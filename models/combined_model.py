@@ -1,300 +1,271 @@
 import torch
-import torch.utils.data 
+import torch.utils.data
 import torch.nn as nn
-import torch.nn.functional as F
 import pytorch_lightning as pl
-import random
 import numpy as np
 import math
-import socket
-import sys
 
-
-#if socket.gethostname() == 'DESKTOP-UOQS0M5': 
-#    sys.path.append("D:/DTUTeam/Kristine2023/NoDiffusion_4D/models/")
-#else:     
-#    sys.path.append("H:/NoDiffusion_time/models/")
-#from models.latent_model import LatentModel
 from models.decoder_arch import SdfDecoder
 from models.condition_arch import ConditionModel
 
+
 class CombinedModel(pl.LightningModule):
-    def __init__(self, specs, test=False):
+    def __init__(self, specs, test=False, n_subjects=None):
         super().__init__()
 
-        self.specs = specs
+        # save_hyperparameters enables load_from_checkpoint without manually passing specs
+        self.save_hyperparameters({"specs": specs, "test": test, "n_subjects": n_subjects})
+
         self.test = test
 
-        if not self.test: 
-            # SDF model related specs
-            self.latent_size = specs["latent_specs"]["latent_size"]
-            self.shape_latent_size = specs["latent_specs"]["shape_latent_size"]
-            self.condition_latent_size = specs["latent_specs"]["condition_latent_size"]
-            self.n_conditions = specs["latent_specs"]["n_conditions"]
-            self.num_examples = specs["latent_specs"]["num_examples"]
-            self.CodeInitStdDev = specs["latent_specs"]["CodeInitStdDev"]
-            self.reg_weight = specs["latent_specs"]["CodeRegularizationLambda"]
-            self.cond_reg_weight = specs["latent_specs"]["ConditionRegularizationLambda"]
+        ls = specs["latent_specs"]
+        lms = specs["latent_model_specs"]
+        cms = specs["condition_model_specs"]
+        opts = specs["optimizer_specs"]
+        recs = specs["reconstruction_specs"]
 
-            self.sdf_lr = specs["latent_specs"]["sdf_lr"]
-        
-            self.dims = specs["latent_model_specs"]["dims"]
-            self.dropout = specs["latent_model_specs"]["dropout"]
-            self.dropout_prob = specs["latent_model_specs"]["dropout_prob"]
-            self.norm_layers = specs["latent_model_specs"]["norm_layers"]
-            self.latent_in = specs["latent_model_specs"]["latent_in"]
+        self.latent_size = ls["latent_size"]
+        self.shape_latent_size = ls["shape_latent_size"]
+        self.condition_latent_size = ls["condition_latent_size"]
+        self.n_conditions = ls["n_conditions"]
+        self.CodeInitStdDev = ls["CodeInitStdDev"]
+        self.reg_weight = ls["CodeRegularizationLambda"]
+        self.cond_reg_weight = ls["ConditionRegularizationLambda"]
+        self.clamp_value = ls["clamp_value"]
+        self.reg_warmup_epochs = opts["reg_warmup_epochs"]
+        self.inference_chunk_size = recs["inference_chunk_size"]
+        self.grid_extent = recs["grid_extent"]
 
-            self.clamp_value = specs["latent_specs"]["clamp_value"]
-            if self.clamp_value: 
-                self.minV = -self.clamp_value
-                self.maxV = self.clamp_value
+        self.loss_l1 = nn.L1Loss(reduction='mean')
 
-            self.loss_l1 = nn.L1Loss(reduction='mean')
+        # n_subjects overrides num_examples when provided (e.g. for test-time optimisation
+        # where the number of test subjects may differ from the training set size)
+        embedding_size = n_subjects if n_subjects is not None else ls["num_examples"]
 
-            # Initialize models and alike
-            self.sdf_model = SdfDecoder(latent_size=self.latent_size,dims=self.dims,dropout=self.dropout,dropout_prob=self.dropout_prob,
-                                    norm_layers = self.norm_layers, latent_in = self.latent_in).requires_grad_(True)
-            
-            self.lat_vecs = torch.nn.Embedding(self.num_examples, self.shape_latent_size, max_norm=None).requires_grad_(True)
+        self.sdf_model = SdfDecoder(
+            latent_size=self.latent_size,
+            dims=lms["dims"],
+            dropout=lms["dropout"],
+            dropout_prob=lms["dropout_prob"],
+            norm_layers=lms["norm_layers"],
+            latent_in=lms["latent_in"],
+        )
+        self.lat_vecs = torch.nn.Embedding(embedding_size, self.shape_latent_size, max_norm=None)
+        self.condition_model = ConditionModel(
+            dim_in=self.n_conditions,
+            depth=cms["depth"],
+            hidden_dim=cms["hidden_dim"],
+            dim_out=self.condition_latent_size,
+        )
 
-            self.condition_model = ConditionModel(dim_in = self.n_conditions, depth = 2, hidden_dim=128,dim_out=self.condition_latent_size).requires_grad_(True)
+        torch.nn.init.normal_(
+            self.lat_vecs.weight.data,
+            0.0,
+            self.CodeInitStdDev / math.sqrt(self.shape_latent_size),
+        )
 
+        if self.test:
+            # At test time only the shape latent codes are optimized
+            self.sdf_model.requires_grad_(False)
+            self.condition_model.requires_grad_(False)
 
-            torch.nn.init.normal_(
-                self.lat_vecs.weight.data,
-                0.0,
-                self.CodeInitStdDev / math.sqrt(self.shape_latent_size),
-            )
-            self.sdf_model.train()
-            self.lat_vecs.train()
-            self.condition_model.train()
-        
-        if self.test: 
-            # SDF model related specs
-            self.latent_size = specs["latent_specs"]["latent_size"]
-            self.shape_latent_size = specs["latent_specs"]["shape_latent_size"]
-            self.condition_latent_size = specs["latent_specs"]["condition_latent_size"]
-            self.n_conditions = specs["latent_specs"]["n_conditions"]
-            self.num_examples = specs["latent_specs"]["num_examples"]                           # TODO this is super hacky but works as long as num_test < num_train
-            self.CodeInitStdDev = specs["latent_specs"]["CodeInitStdDev"]
-            self.reg_weight = specs["latent_specs"]["CodeRegularizationLambda"]
-            self.cond_reg_weight = specs["latent_specs"]["ConditionRegularizationLambda"]
-
-            self.sdf_lr = 5e-3# specs["latent_specs"]["sdf_lr"]
-        
-            self.dims = specs["latent_model_specs"]["dims"]
-            self.dropout = specs["latent_model_specs"]["dropout"]
-            self.dropout_prob = specs["latent_model_specs"]["dropout_prob"]
-            self.norm_layers = specs["latent_model_specs"]["norm_layers"]
-            self.latent_in = specs["latent_model_specs"]["latent_in"]
-
-            self.clamp_value = specs["latent_specs"]["clamp_value"]
-            if self.clamp_value: 
-                self.minV = -self.clamp_value
-                self.maxV = self.clamp_value
-
-            self.loss_l1 = nn.L1Loss(reduction='mean')
-
-            # Initialize models and alike
-            self.sdf_model = SdfDecoder(latent_size=self.latent_size,dims=self.dims,dropout=self.dropout,dropout_prob=self.dropout_prob,
-                                    norm_layers = self.norm_layers, latent_in = self.latent_in).requires_grad_(False)
-            
-            self.lat_vecs = torch.nn.Embedding(self.num_examples, self.shape_latent_size, max_norm=None).requires_grad_(True)
-
-            self.condition_model = ConditionModel(dim_in = self.n_conditions, depth = 2, hidden_dim=128,dim_out=self.condition_latent_size).requires_grad_(False)
-
-            torch.nn.init.normal_(
-                self.lat_vecs.weight.data,
-                0.0,
-                self.CodeInitStdDev / math.sqrt(self.shape_latent_size),
-            )
-            self.lat_vecs.train()
-
-        
     def training_step(self, x, idx):
-        if not self.test: 
+        if not self.test:
             return self.train_latent(x)
-        else: 
+        else:
             return self.optimize_latent_testtime(x)
-        
-
 
     def configure_optimizers(self):
-        if not self.test: 
+        opts = self.hparams["specs"]["optimizer_specs"]
+        ls = self.hparams["specs"]["latent_specs"]
+        if not self.test:
             params_list = [
-                {'params': self.lat_vecs.parameters(), 'lr': self.specs["latent_specs"]['latent_lr']},
-                {'params': self.sdf_model.parameters(), 'lr': self.specs["latent_specs"]['sdf_lr']},
-                {'params': self.condition_model.parameters(), 'lr': self.specs["latent_specs"]['sdf_lr']}
+                {'params': self.lat_vecs.parameters(), 'lr': ls["latent_lr"]},
+                {'params': self.sdf_model.parameters(), 'lr': ls["sdf_lr"]},
+                {'params': self.condition_model.parameters(), 'lr': ls["sdf_lr"]},
             ]
-            optimizer = torch.optim.Adam(params_list)
-            lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 200, gamma=0.5, last_epoch=-1, verbose=False)
-        else: 
+            gamma = opts["lr_scheduler_gamma_train"]
+        else:
             params_list = [
-                {'params': self.lat_vecs.parameters(), 'lr': 5e-3},
+                {'params': self.lat_vecs.parameters(), 'lr': opts["test_latent_lr"]},
                 {'params': self.sdf_model.parameters(), 'lr': 0},
-                {'params': self.condition_model.parameters(), 'lr': 0}
+                {'params': self.condition_model.parameters(), 'lr': 0},
             ]
-            optimizer = torch.optim.Adam(params_list)
-            lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 200, gamma=0.9, last_epoch=-1, verbose=False)
-        
-        return {
-                "optimizer": optimizer,
-                "lr_scheduler": lr_scheduler 
-        }
-    
+            gamma = opts["lr_scheduler_gamma_test"]
 
-    def train_latent(self,x): 
-        # Prepare input
-        input = x["coord"].view(-1, x["coord"].size(2))
-        distance = x["dist"].view(-1)
+        optimizer = torch.optim.Adam(params_list)
+        lr_scheduler = torch.optim.lr_scheduler.StepLR(
+            optimizer, opts["lr_scheduler_step"], gamma=gamma, last_epoch=-1, verbose=False
+        )
+        return {"optimizer": optimizer, "lr_scheduler": lr_scheduler}
+
+    def _forward_pass(self, x):
+        """Shared forward pass for train and test-time steps."""
+        coords = x["coord"].view(-1, x["coord"].size(2))
+        distances = x["dist"].view(-1)
         index = x["index"]
-        #conditions = torch.zeros((index.shape[0],7)).cuda()
         conditions = x["condition"]
 
-        n_samples = input.shape[0]/len(index)
+        n_samples = coords.shape[0] / len(index)
         index_repeat = index.repeat_interleave(int(n_samples))
+
         shape_latent = self.lat_vecs(index_repeat)
-        #latent_dropout = nn.Dropout(p=0.2)
-        #shape_latent = latent_dropout(shape_latent)
-        #concat_input = torch.cat([shape_latent,input],axis=1)
-        pred_cond = self.condition_model(conditions)        
-        condition_latent = pred_cond.repeat_interleave(int(n_samples),axis=0)
-        concat_input = torch.cat([condition_latent,shape_latent,input],axis=1)
+        pred_cond = self.condition_model(conditions)
+        condition_latent = pred_cond.repeat_interleave(int(n_samples), dim=0)
+        concat_input = torch.cat([condition_latent, shape_latent, coords], dim=1)
 
-        # predict
         pred_sdf = self.sdf_model(concat_input).squeeze()
+        pred_sdf = torch.clamp(pred_sdf, -self.clamp_value, self.clamp_value)
+        distances = torch.clamp(distances, -self.clamp_value, self.clamp_value)
 
-        #print(self.lat_vecs.weight.grad)
-        #print(self.sdf_model.lin0.weight.grad)
+        return pred_sdf, distances, index, pred_cond
 
-        # compute loss
-        pred_sdf = torch.clamp(pred_sdf,-self.clamp_value,self.clamp_value)
-        distance = torch.clamp(distance,-self.clamp_value,self.clamp_value)
+    def train_latent(self, x):
+        pred_sdf, distances, index, pred_cond = self._forward_pass(x)
 
-        l1_loss = self.loss_l1(pred_sdf,distance)
+        l1_loss = self.loss_l1(pred_sdf, distances)
         reg_loss = torch.sum(torch.norm(self.lat_vecs(index), dim=1))
         logprob_loss = self.cdf_loss(self.lat_vecs(index))
         condition_reg_loss = torch.sum(torch.norm(pred_cond, dim=1))
 
-        #total_loss = self.reg_weight*reg_loss*min(1, self.current_epoch / 100) + l1_loss 
-        #total_loss = l1_loss + (self.reg_weight * logprob_loss) * min(1, self.current_epoch / 100) 
-        #total_loss = l1_loss + (self.reg_weight * logprob_loss + self.cond_reg_weight * condition_reg_loss) * min(1, self.current_epoch / 100) 
-        #total_loss = l1_loss + (self.reg_weight * reg_loss + self.cond_reg_weight * condition_reg_loss) * min(1, self.current_epoch / 100) 
-        total_loss = l1_loss + (self.reg_weight * reg_loss) * min(1, self.current_epoch / 100) 
+        reg_ramp = min(1, self.current_epoch / self.reg_warmup_epochs)
+        total_loss = l1_loss + self.reg_weight * reg_loss * reg_ramp
 
-        loss_dict = {
-            "total:": total_loss,
-            "regularization: ": reg_loss,
-            "log_prob: ": logprob_loss,
-            "condition_regularization: ": condition_reg_loss,
-            "reconstruction: ": l1_loss,
-            "pred_min: ": pred_sdf.min(),
-            "pred_max: ": pred_sdf.max()
-        }
-        self.log_dict(loss_dict, prog_bar=True, enable_graph=False)
+        self.log_dict({
+            "total": total_loss,
+            "regularization": reg_loss,
+            "log_prob": logprob_loss,
+            "condition_regularization": condition_reg_loss,
+            "reconstruction": l1_loss,
+            "pred_min": pred_sdf.min(),
+            "pred_max": pred_sdf.max(),
+        }, prog_bar=True, enable_graph=False)
 
         return total_loss
-    
-    def optimize_latent_testtime(self,x):
+
+    def validation_step(self, x, idx):
+        # Sequence completion validation: optimise a fresh latent code from a single
+        # observed timeframe (timeframe 0), then evaluate reconstruction across all
+        # remaining timeframes. Mirrors the sequence_completion_test task in Test.py.
+        #
+        # Data layout from the dataloader (time_sequence = [0, 5, 10, ..., 95]):
+        #   coords rows 0         : n_samples  → timeframe 0  (fit)
+        #   coords rows n_samples : end         → timeframes 5–95 (eval)
+        #
+        # Val dataloader must use batch_size=1 — enforced in Train.py.
+
+        coords_all = x["coord"].squeeze(0)   # [n_timesteps * n_samples, 4]
+        dist_all   = x["dist"].squeeze(0)    # [n_timesteps * n_samples]
+        conditions = x["condition"]          # [1, n_conditions]
+
+        opts      = self.hparams["specs"]["optimizer_specs"]
+        n_samples = self.hparams["specs"]["data_specs"]["train_samples_per_timestep"]
+
+        coords_fit  = coords_all[:n_samples]
+        dist_fit    = dist_all[:n_samples]
+        coords_eval = coords_all[n_samples:]
+        dist_eval   = dist_all[n_samples:]
+
+        # Condition embedding is fixed — compute once outside the inner loop
+        with torch.no_grad():
+            pred_cond = self.condition_model(conditions)  # [1, condition_latent_size]
+
+        # Fresh latent for this val subject
+        z = torch.zeros(1, self.shape_latent_size, device=self.device)
+        torch.nn.init.normal_(z, 0.0, self.CodeInitStdDev / math.sqrt(self.shape_latent_size))
+        z.requires_grad_(True)
+
+        # Temporarily freeze model weights so backward only accumulates grad on z
+        self.sdf_model.requires_grad_(False)
+        self.condition_model.requires_grad_(False)
+
+        inner_optimizer = torch.optim.Adam([z], lr=opts["test_latent_lr"])
+
+        with torch.enable_grad():
+            for _ in range(opts["val_inner_steps"]):
+                inner_optimizer.zero_grad()
+                concat_input = torch.cat(
+                    [pred_cond.expand(n_samples, -1), z.expand(n_samples, -1), coords_fit], dim=1
+                )
+                pred_sdf   = torch.clamp(self.sdf_model(concat_input).squeeze(), -self.clamp_value, self.clamp_value)
+                dist_clamp = torch.clamp(dist_fit, -self.clamp_value, self.clamp_value)
+                self.loss_l1(pred_sdf, dist_clamp).backward()
+                inner_optimizer.step()
+
+        # Restore model gradients for training
+        self.sdf_model.requires_grad_(True)
+        self.condition_model.requires_grad_(True)
+
+        # Evaluate the optimised latent on held-out timeframes
+        n_eval = coords_eval.shape[0]
+        concat_eval    = torch.cat(
+            [pred_cond.expand(n_eval, -1), z.detach().expand(n_eval, -1), coords_eval], dim=1
+        )
+        pred_sdf_eval   = torch.clamp(self.sdf_model(concat_eval).squeeze(), -self.clamp_value, self.clamp_value)
+        dist_eval_clamp = torch.clamp(dist_eval, -self.clamp_value, self.clamp_value)
+        val_loss = self.loss_l1(pred_sdf_eval, dist_eval_clamp)
+
+        self.log("val_reconstruction", val_loss, prog_bar=True, on_epoch=True, sync_dist=True)
+        return val_loss
+
+    def optimize_latent_testtime(self, x):
         self.sdf_model.eval()
         self.condition_model.eval()
 
-        # Prepare input
-        input = x["coord"].view(-1, x["coord"].size(2))
-        distance = x["dist"].view(-1)
-        index = x["index"]
-        #conditions = torch.zeros((index.shape[0],7)).cuda()#x["condition"]
-        conditions = x["condition"]
-        
-        n_samples = input.shape[0]/len(index)
-        index_repeat = index.repeat_interleave(int(n_samples))
-        shape_latent = self.lat_vecs(index_repeat)
-        #concat_input = torch.cat([shape_latent,input],axis=1)
-        pred_cond = self.condition_model(conditions)        
-        condition_latent = pred_cond.repeat_interleave(int(n_samples),axis=0)
-        concat_input = torch.cat([condition_latent,shape_latent,input],axis=1)
+        pred_sdf, distances, index, pred_cond = self._forward_pass(x)
 
-        # predict
-        pred_sdf = self.sdf_model(concat_input).squeeze()
-
-        #print(self.lat_vecs.weight.grad)
-        #print(self.sdf_model.lin0.weight.grad)
-
-        # compute loss
-        pred_sdf = torch.clamp(pred_sdf,-self.clamp_value,self.clamp_value)
-        distance = torch.clamp(distance,-self.clamp_value,self.clamp_value)
-
-        l1_loss = self.loss_l1(pred_sdf,distance)
+        l1_loss = self.loss_l1(pred_sdf, distances)
         reg_loss = torch.sum(torch.norm(self.lat_vecs(index), dim=1))
         logprob_loss = self.cdf_loss(self.lat_vecs(index))
         condition_reg_loss = torch.sum(torch.norm(pred_cond, dim=1))
 
-        #total_loss = self.reg_weight*reg_loss*min(1, self.current_epoch / 100) + l1_loss 
-        total_loss = l1_loss + (self.reg_weight * logprob_loss) * min(1, self.current_epoch / 100) 
-        #total_loss = l1_loss + (self.reg_weight * logprob_loss + self.cond_reg_weight * condition_reg_loss) * min(1, self.current_epoch / 100) 
+        reg_ramp = min(1, self.current_epoch / self.reg_warmup_epochs)
+        # Use the same L2 norm regularisation as train_latent (DeepSDF-style)
+        total_loss = l1_loss + self.reg_weight * reg_loss * reg_ramp
 
-        loss_dict = {
-            "total:": total_loss,
-            "regularization: ": reg_loss,
-            "log_prob: ": logprob_loss,
-            "condition_regularization: ": condition_reg_loss,
-            "reconstruction: ": l1_loss,
-            "pred_min: ": pred_sdf.min(),
-            "pred_max: ": pred_sdf.max()
-        }
-        self.log_dict(loss_dict, prog_bar=True, enable_graph=False)
+        self.log_dict({
+            "total": total_loss,
+            "regularization": reg_loss,
+            "log_prob": logprob_loss,
+            "condition_regularization": condition_reg_loss,
+            "reconstruction": l1_loss,
+            "pred_min": pred_sdf.min(),
+            "pred_max": pred_sdf.max(),
+        }, prog_bar=True, enable_graph=False)
 
         return total_loss
 
-    def reconstruct_from_latent_code_time(self,latent_code,retrieval_res,t):
+    def reconstruct_from_latent_code_time(self, latent_code, retrieval_res, t):
         self.sdf_model.eval()
 
-        # Create grid
-        N = retrieval_res
-        x = np.linspace(-0.5, 0.5, N)
+        g = self.grid_extent
+        x = np.linspace(-g, g, retrieval_res)
         X, Y, Z = np.meshgrid(x, x, x, indexing='ij')
         X = X.reshape((np.prod(X.shape),))
         Y = Y.reshape((np.prod(Y.shape),))
         Z = Z.reshape((np.prod(Z.shape),))
-        T = np.ones(X.shape)*t
+        T = np.ones(X.shape) * t
 
-        samples = torch.tensor(np.column_stack((X, Y, Z,T)))
-
-        num_samples = N ** 3
-        latent_repeat = latent_code.unsqueeze(dim=0).repeat_interleave(int(num_samples),dim=0)
-
-        batches = int(np.ceil(num_samples/(64**3)))*2
-        samples_per_batch = int(num_samples/batches)
+        samples = torch.tensor(np.column_stack((X, Y, Z, T)))
+        num_samples = retrieval_res ** 3
+        latent_repeat = latent_code.unsqueeze(0).repeat_interleave(num_samples, dim=0)
         pred_sdf = torch.zeros(num_samples)
-        
 
-        print("Number of batches: ",batches)
-        for i in range(batches):
-            # Concatenate with latent_vector
-          
-            concat_input = torch.cat([latent_repeat[i*samples_per_batch:(i+1)*samples_per_batch,:],samples[i*samples_per_batch:(i+1)*samples_per_batch,:].to('cuda:0')],axis=1)
+        chunk = self.inference_chunk_size
+        for start in range(0, num_samples, chunk):
+            end = min(start + chunk, num_samples)
+            concat_input = torch.cat(
+                [latent_repeat[start:end], samples[start:end].to(self.device)], dim=1
+            )
+            pred_sdf[start:end] = self.sdf_model(concat_input).squeeze().detach().cpu()
 
-            #batch_input = concat_input[i*samples_per_batch:(i+1)*samples_per_batch,:]
-            #print(batch_input.shape)
-            batch_sdf = self.sdf_model(concat_input).squeeze()
-            batch_sdf_cpu = batch_sdf.detach().cpu()
-            pred_sdf[i*samples_per_batch:(i+1)*samples_per_batch] = batch_sdf_cpu
-        
-
-        # Transform to surface
-        pred_sdf = pred_sdf.reshape(N, N, N)
-        pred_sdf = pred_sdf.flip(0,1)
+        pred_sdf = pred_sdf.reshape(retrieval_res, retrieval_res, retrieval_res)
+        pred_sdf = pred_sdf.flip(0, 1)
 
         return pred_sdf
-    
-    def cdf_loss(self,sample):
-        mean = torch.tensor(np.zeros(sample.shape[1])).cuda()
-        covariance_matrix = torch.eye(sample.shape[1]).cuda()#torch.tensor([[1.0, 0.5], [0.5, 2.0]])
-        
-        # Multivariate normal distribution
+
+    def cdf_loss(self, sample):
+        mean = torch.zeros(sample.shape[1], device=sample.device)
+        covariance_matrix = torch.eye(sample.shape[1], device=sample.device)
         mvn = torch.distributions.MultivariateNormal(loc=mean, covariance_matrix=covariance_matrix)
-
-        # Calculate the log_prob
-        cdf_value = torch.abs(mvn.log_prob(sample))
-
-        return torch.mean(cdf_value)
+        return torch.mean(torch.abs(mvn.log_prob(sample)))

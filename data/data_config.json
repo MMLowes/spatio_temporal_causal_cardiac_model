@@ -1,0 +1,24 @@
+{
+  "mesh_base": "/storage/DTU-CFA-2-v2/LALAAPV/mesh/",
+  "align_base": "/storage/DTU-CFA-2-v2/LALAAPV/aligned_mesh/",
+  "shape_diameter_path": "/storage/DTU-CFA-2-v2/LALAAPV/shape_diameter/",
+  "sample_base": "/storage/DTU-CFA-2-v2/LALAAPV/samples/",
+  "patient_ids_file": "/storage/DTU-CFA-2-v2/LALAAPV/patient_ids.txt",
+  "align_to": "SUBJECT_ID_TIME",
+  "align_time": "0",
+
+  "time_start": 0,
+  "time_end": 100,
+  "time_step": 5,
+
+  "global_scale": 0.01178938279155948,
+  "scale_margin": 0.8,
+
+  "n_uniform_samples": 10000,
+  "uniform_sample_range": 1.0,
+  "n_surface_samples": 50000,
+  "volatile_factor": 100,
+  "volatile_threshold": 0.15,
+
+  "n_workers": 16
+}

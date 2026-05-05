@@ -1,0 +1,54 @@
+{
+  "name": "cardiac_scm_v1",
+  "description": "Clinical SCM for UK Biobank cardiac cohort. DAG drafted 2026-04 with CHAI. LA is the external image mechanism (the INR) and is not trained by ClinicalSCM.",
+  "nodes": {
+    "age": {
+      "type": "continuous",
+      "parents": [],
+      "unit": "years",
+      "mechanism": { "kind": "nsf", "transforms": 5, "bins": 8, "hidden_features": [64, 64] }
+    },
+    "sex": {
+      "type": "binary",
+      "parents": [],
+      "unit": "0=female, 1=male",
+      "mechanism": { "kind": "empirical_bernoulli" }
+    },
+    "smoking": {
+      "type": "binary",
+      "parents": ["age", "sex"],
+      "unit": "0=never, 1=ever",
+      "mechanism": { "kind": "conditional_bernoulli", "hidden_features": [64, 64] }
+    },
+    "bmi": {
+      "type": "continuous",
+      "parents": ["age", "sex"],
+      "unit": "kg/m^2",
+      "mechanism": { "kind": "nsf", "transforms": 5, "bins": 8, "hidden_features": [64, 64] }
+    },
+    "diabetes": {
+      "type": "binary",
+      "parents": ["age", "sex", "bmi", "smoking"],
+      "unit": "0=no, 1=yes",
+      "mechanism": { "kind": "conditional_bernoulli", "hidden_features": [64, 64] }
+    },
+    "hr": {
+      "type": "continuous",
+      "parents": ["age", "sex", "bmi", "smoking"],
+      "unit": "bpm",
+      "mechanism": { "kind": "nsf", "transforms": 5, "bins": 8, "hidden_features": [64, 64] }
+    },
+    "sbp": {
+      "type": "continuous",
+      "parents": ["age", "sex", "bmi"],
+      "unit": "mmHg",
+      "mechanism": { "kind": "nsf", "transforms": 5, "bins": 8, "hidden_features": [64, 64] }
+    },
+    "la": {
+      "type": "external_image",
+      "parents": ["age", "sex", "smoking", "bmi", "diabetes", "hr", "sbp"],
+      "unit": "SDF over 4D spacetime",
+      "note": "Image mechanism (INR auto-decoder) lives in models/inr/. NOT trained by ClinicalSCM; listed here for DAG completeness so parent edges are recorded."
+    }
+  }
+}

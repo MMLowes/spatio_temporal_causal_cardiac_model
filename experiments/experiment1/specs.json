@@ -1,10 +1,13 @@
 {
   "Description" : "Training scripts as of MICCAI 2024",
   "TrainSplit" : "data/splits/train.json",
+  "ValSplit"  : "data/splits/val.json",
   "TestSplit" : "data/splits/test.json",
-  "data_path" : "path/to/point_distance/samples/",
+  "data_path" : "/storage/DTU-CFA-2-v2/LALAAPV/samples/",
+  "split_dataset" : "acronym",
+  "split_class" : "LALAA",
 
-  "num_epochs" : 1001,
+  "num_epochs" : 2, 
   "log_freq" : 100,
 
   "latent_specs": {
@@ -17,9 +20,10 @@
     "CodeRegularizationLambda" : 1e-4,
     "ConditionRegularizationLambda": 1e-4,
     "clamp_value": 0.1,
-    "num_examples": 300,
-    "n_conditions": 7
+    "num_examples": 788,
+    "n_conditions": 9
   },
+
   "latent_model_specs" : {
     "dims" : [ 512, 512, 512, 512, 512, 512, 512, 512 ],
     "dropout" : [0, 1, 2, 3, 4, 5, 6, 7],
@@ -30,7 +34,46 @@
     "use_tanh" : false,
     "latent_dropout" : false,
     "weight_norm" : true
-    }
+  },
+
+  "condition_model_specs": {
+    "depth": 2,
+    "hidden_dim": 128
+  },
+
+  "data_specs": {
+    "time_start": 0,
+    "time_end": 100,
+    "time_step": 5,
+    "time_normalization": 100,
+    "train_samples_per_timestep": 800,
+    "test_samples_per_timestep": 8000,
+    "test_timeframe": 0,
+    "cache_in_memory": false
+  },
+
+  "optimizer_specs": {
+    "lr_scheduler_step": 200,
+    "lr_scheduler_gamma_train": 0.5,
+    "lr_scheduler_gamma_test": 0.9,
+    "test_latent_lr": 0.005,
+    "reg_warmup_epochs": 100,
+    "val_inner_steps": 200
+  },
+
+  "reconstruction_specs": {
+    "inference_chunk_size": 262144,
+    "grid_extent": 0.5
+  },
+
+  "test_specs": {
+    "test_epochs": 800
+  },
+
+  "condition_normalization": {
+    "bp_min": 80,
+    "bp_max": 200
+  },
+
+  "seed": 42
 }
-
-

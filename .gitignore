@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# PyTorch / training artefacts
+*.pth
+*.pt
+*.ckpt
+lightning_logs/
+wandb/
+
+# Experiment outputs (meshes, volumes, reconstructions)
+experiments/*/sequence_completion_training/
+experiments/*/sequence_completion_test/
+experiments/*/sequence_generation/
+experiments/*/sequence_generation_similarconditions/
+
+# Data (large binary files — keep split JSONs and config)
+data/subjects/
+data/*.npz
+data/*.nii
+data/*.nii.gz
+
+# Logs and debug files
+*.log
+tea_debug.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Assets / media (generated figures and GIFs)
+assets/
+*.gif
+*.png
+*.mp4
+
+# Prompt / scratch files
+claude_code_prompt_*.md

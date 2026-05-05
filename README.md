@@ -10,12 +10,12 @@ Repository linked to publication: "Spatio-temporal neural distance fields for co
 ##
 Completed heart cycle for a normal (left) and abnormal (right) beating pattern:
 <div>
-    <img src="https://github.com/kristineaajuhl/spatio_temporal_generative_cardiac_model/blob/main/normal_cropped.gif" width="45%"/>
-    <img src="https://github.com/kristineaajuhl/spatio_temporal_generative_cardiac_model/blob/main/abnormal_1hb.gif" width="45%"/>
+    <img src="assets/normal_cropped.gif" width="45%"/>
+    <img src="assets/abnormal_1hb.gif" width="45%"/>
 <div>
 
 <div>
-    <img src="https://github.com/kristineaajuhl/spatio_temporal_generative_cardiac_model/blob/main/reconstruction_v2.png" width="80%"/>
+    <img src="assets/reconstruction_v2.png" width="80%"/>
 </div>
 
 
@@ -36,7 +36,7 @@ python sample_distances_time.py
 ```
 
 ## Training
-![](https://github.com/kristineaajuhl/spatio_temporal_generative_cardiac_model/blob/main/pipeline.png)
+![](assets/pipeline.png)
 
 ```
 python train.py --exp_dir "Path/to/experiment/folder/" 
