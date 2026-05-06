@@ -240,13 +240,13 @@ class ConditionalBernoulli(Mechanism):
         return torch.distributions.Bernoulli(probs=p.clamp(1e-6, 1 - 1e-6)).sample()
 
     def abduct(self, value: torch.Tensor, parents_tensor: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
-            p = self._prob(parents_tensor)
+        # no no_grad here: gradient must flow through p when training jointly with the INR
+        p = self._prob(parents_tensor)
         return torch.where(value > 0.5, p / 2, (p + 1.0) / 2)
 
     def predict(self, eps: torch.Tensor, parents_tensor: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
-            p = self._prob(parents_tensor)
+        # no no_grad here: gradient must flow through p when training jointly with the INR
+        p = self._prob(parents_tensor)
         return (eps < p).float()
 
     def fit(

@@ -7,7 +7,8 @@ import os
 class DistanceSamplesLoader_wConditions(torch.utils.data.Dataset):
     def __init__(self, data_path, split_file=None, test=False,
                  time_sequence=None, n_samples_train=800, n_samples_test=8000,
-                 test_timeframe=0, time_normalization=100, cache_in_memory=False):
+                 test_timeframe=0, time_normalization=100, cache_in_memory=False,
+                 conditions_file="conditions_v2.npz"):
         super().__init__()
 
         self.test = test
@@ -21,6 +22,7 @@ class DistanceSamplesLoader_wConditions(torch.utils.data.Dataset):
         else:
             self.time_sequence = np.arange(0, 100, 5)
 
+        self.conditions_file = conditions_file
         self.base_paths = self.get_base_paths(data_path, split_file)
         print("dataset len: ", len(self.base_paths))
 
@@ -58,7 +60,7 @@ class DistanceSamplesLoader_wConditions(torch.utils.data.Dataset):
             )
             dist[i * n_samples:(i + 1) * n_samples] = sample[selected_indices, 3]
 
-        condition_path = self.base_paths[index] + "/conditions_v2.npz"
+        condition_path = self.base_paths[index] + "/" + self.conditions_file
         condition = np.load(condition_path)["cond"]
 
         return {
