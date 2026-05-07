@@ -47,7 +47,7 @@ def convert_sdf_samples_to_ply(
     #print(np.min(numpy_3d_sdf_tensor))
     #print(np.max(numpy_3d_sdf_tensor))
 
-    verts, faces, normals, values = skimage.measure.marching_cubes_lewiner(
+    verts, faces, normals, values = skimage.measure.marching_cubes(
         numpy_3d_sdf_tensor, level=0.0, spacing=[voxel_size] * 3
     )
 

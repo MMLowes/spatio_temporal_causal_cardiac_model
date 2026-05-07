@@ -10,7 +10,7 @@ import numpy as np
 
 from models.combined_model import CombinedModel
 from dataloader.distancesamples_loader import DistanceSamplesLoader_wConditions
-from models.utils import convert_sdf_samples_to_ply, save_sdf_samples_as_nifti
+from utils.utils import convert_sdf_samples_to_ply, save_sdf_samples_as_nifti
 
 
 def reconstruct_timeseries_from_latent_code(model, latent_code, retrieval_res, base_path, filename, t):

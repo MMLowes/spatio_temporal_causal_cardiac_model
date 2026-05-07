@@ -2,30 +2,73 @@
 test_scm.py — inference and evaluation for CombinedModelSCM.
 
 Tasks (--task):
-  sequence_completion_training   Reconstruct a training subject at all time steps.
-  sequence_completion_test       Fit latent codes to test subjects (single observed
-                                 frame), then reconstruct full sequences.
-  sequence_generation            Sample new shape codes and generate sequences for
-                                 user-specified demographic conditions.
-  sequence_generation_similarconditions
-                                 Like sequence_generation but conditions are read
-                                 from test subjects' condition files.
-  sequence_counterfactual        For each test subject: fix the shape latent, apply
-                                 a do-intervention via the SCM, and reconstruct the
-                                 counterfactual cardiac sequence.
-                                 Interventions are defined in specs["counterfactual_specs"].
+  sequence_completion_training
+      Reconstruct the first training subject using its stored latent code.
 
-Usage:
+  sequence_completion_test
+      Per-patient test-time optimisation: fit a fresh shape latent code to
+      each test subject's single observed frame, then reconstruct the full
+      cardiac sequence.
+
+      Freeze contract (enforced by CombinedModelSCM with test=True):
+        - SdfDecoder        → frozen (requires_grad=False)
+        - ClinicalSCM       → frozen (requires_grad=False)
+        - Projection MLP    → frozen (requires_grad=False)
+        - lat_vecs[subject] → ONLY parameter optimised
+
+  sequence_generation
+      Sample new shape codes from the training latent distribution and
+      reconstruct sequences for a specified demographic condition.
+      Condition is set in specs["generation_specs"]["condition_raw"].
+
+  sequence_generation_similarconditions
+      Same as sequence_generation but demographics come from the test CSV.
+
+  sequence_counterfactual
+      For each test subject: fix their shape latent, apply a do-intervention
+      via the SCM (Pearl three-step), reconstruct the counterfactual sequence.
+
+      Where to specify interventions
+      ──────────────────────────────
+      Option 1 — command line (single intervention scenario):
+          --intervention sbp=180
+          --intervention sbp=180,bmi=35   (multiple nodes at once)
+
+      Option 2 — specs.json (multiple scenarios run in one pass):
+          "counterfactual_specs": {
+            "n_subjects": 10,
+            "interventions": [
+              {"sbp": 180},
+              {"sbp": 110},
+              {"bmi": 35}
+            ]
+          }
+      CLI overrides specs.json when provided.
+
+      Requires running sequence_completion_test first to save per-subject
+      latent codes (used unless the training lat_vecs happen to be the right
+      size for the test set).
+
+Usage examples:
     python test_scm.py --exp_dir experiments/experiment_scm/ --resume last \\
-                       --task sequence_counterfactual
+                       --task sequence_completion_test
+
+    python test_scm.py --exp_dir experiments/experiment_scm/ --resume last \\
+                       --task sequence_counterfactual --intervention sbp=180
+
+    python test_scm.py --exp_dir experiments/experiment_scm/ --resume last \\
+                       --task sequence_counterfactual --intervention sbp=180,bmi=35
 """
 
+import math
 import os
 import json
 import argparse
 
 import numpy as np
+import pandas as pd
 import torch
+import torch.nn as nn
 import torch.utils.data
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -33,28 +76,88 @@ from pytorch_lightning.loggers import WandbLogger
 
 from models.causal.combined_model_scm import CombinedModelSCM
 from dataloader.distancesamples_loader import DistanceSamplesLoader_wConditions
-from models.utils import convert_sdf_samples_to_ply, save_sdf_samples_as_nifti
+from utils.utils import convert_sdf_samples_to_ply, save_sdf_samples_as_nifti
 
 
 # ---------------------------------------------------------------------------
-# Shared helpers
+# Helpers — demographics
 # ---------------------------------------------------------------------------
 
-def _load_condition(data_path, subject_id, conditions_file):
-    path = os.path.join(data_path, subject_id, conditions_file)
-    return torch.tensor(np.load(path)["cond"], dtype=torch.float32)
+def _load_demography(specs):
+    """
+    Return {subject_id: float32 tensor} from the demography CSV.
+    Applies specs["column_mapping"] to translate SCM node names to CSV column names.
+    """
+    csv_path       = specs["demography_csv"]
+    subject_id_col = specs.get("subject_id_col", "ID")
+    node_order     = specs["scm_node_order"]
+    mapping        = specs.get("column_mapping") or {}
+
+    df          = pd.read_csv(csv_path).set_index(subject_id_col)
+    resolved    = {node: mapping.get(node, node) for node in node_order}
+    missing     = [f"{n}->{c}" for n, c in resolved.items() if c not in df.columns]
+    if missing:
+        raise ValueError(f"CSV columns not found in {csv_path}: {missing}")
+
+    csv_columns = [resolved[n] for n in node_order]
+    return {
+        str(sid): torch.tensor(df.loc[sid, csv_columns].to_numpy(dtype=np.float32))
+        for sid in df.index
+    }
+
+
+def _condition_tensor(demography, subject_id, device):
+    if subject_id not in demography:
+        raise KeyError(f"Subject '{subject_id}' not found in demography CSV.")
+    return demography[subject_id].to(device)
+
+
+# ---------------------------------------------------------------------------
+# Helpers — latent codes and reconstruction
+# ---------------------------------------------------------------------------
+
+def _concat_code(model, condition, shape_code):
+    """Build [condition_latent | shape_latent] on the model's device."""
+    with torch.no_grad():
+        cond_code = model.condition_encoder(condition.unsqueeze(0).to(model.device))
+    return torch.cat([cond_code.squeeze(0), shape_code.to(model.device)], dim=0)
+
+
+def _load_shape_code(model, exp_dir, sample_idx, id_name):
+    """
+    Return the per-subject shape latent saved by sequence_completion_test.
+    The saved file contains [condition_latent | shape_latent]; we slice off
+    the condition part to recover only the shape code.
+
+    The fallback to training lat_vecs is intentionally absent: the training
+    model's lat_vecs are indexed by TRAINING subject position, which has no
+    meaningful correspondence to test subject position, so using them would
+    silently produce wrong counterfactuals.
+    """
+    latent_path = os.path.join(exp_dir, "sequence_completion_test", f"{id_name}_latent.npz")
+    if not os.path.exists(latent_path):
+        raise FileNotFoundError(
+            f"No saved latent for '{id_name}' at {latent_path}. "
+            "Run sequence_completion_test first to optimise and save per-subject latent codes."
+        )
+    saved = np.load(latent_path)["code"]
+    # saved layout: [condition_latent (condition_latent_size,) | shape_latent (shape_latent_size,)]
+    return torch.tensor(saved[model.condition_latent_size:], dtype=torch.float32).to(model.device)
 
 
 def reconstruct_timeseries(model, latent_code, retrieval_res, base_path, filename, t, ds):
-    sdf_out = os.path.join(base_path, "reconstruction" + filename + ".nii")
-    ply_out  = os.path.join(base_path, "reconstruction" + filename + ".ply")
+    
+    sdf_out = os.path.join(base_path, "sdf_recon", f"sdf_{filename}.nii")
+    ply_out  = os.path.join(base_path, "mesh_recon", f"mesh_{filename}.ply")
+    os.makedirs(os.path.dirname(sdf_out), exist_ok=True)
+    os.makedirs(os.path.dirname(ply_out), exist_ok=True)
 
-    g         = model.grid_extent
+    g            = model.grid_extent
     voxel_size   = (2 * g) / (retrieval_res - 1)
     voxel_origin = [-g * 2] * 3
 
     pred_sdf = model.reconstruct_from_latent_code_time(
-        latent_code, retrieval_res, t=t / ds["time_normalization"]
+        latent_code, retrieval_res, t=t
     )
     pred_sdf = torch.flip(pred_sdf, [0, 1])
 
@@ -71,241 +174,287 @@ def get_split_filenames(split, specs):
     return split[specs["split_dataset"]][specs["split_class"]]
 
 
-def _concat_code(model, condition, shape_code):
-    """Build the full latent = [condition_latent | shape_latent] on the model's device."""
-    cond_code = model.condition_encoder(condition.unsqueeze(0).to(model.device))
-    return torch.cat([cond_code.squeeze(0), shape_code.to(model.device)], dim=0)
+# ---------------------------------------------------------------------------
+# Helpers — dataloaders
+# ---------------------------------------------------------------------------
+
+def _make_dataloader(specs, split, test_mode, n_samples_test=None, test_timeframe=None,
+                     batch_size=1, workers=1, shuffle=False):
+    ds = specs["data_specs"]
+    dataset = DistanceSamplesLoader_wConditions(
+        specs["data_path"], split, test=test_mode,
+        n_samples_test=n_samples_test or ds["test_samples_per_timestep"],
+        test_timeframe=test_timeframe if test_timeframe is not None else ds["test_timeframe"],
+        time_normalization=ds["time_normalization"],
+        cache_in_memory=ds.get("cache_in_memory", False),
+        demography_csv=specs.get("demography_csv"),
+        subject_id_col=specs.get("subject_id_col", "ID"),
+        scm_node_order=specs.get("scm_node_order"),
+        column_mapping=specs.get("column_mapping"),
+    )
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=batch_size, num_workers=workers,
+        drop_last=False, shuffle=shuffle,
+        pin_memory=True, persistent_workers=True,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Tasks
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
 def test(args, specs, ds):
     pl.seed_everything(specs["seed"])
 
-    ckpt   = "{}.ckpt".format(args.resume) if args.resume == 'last' else "epoch={}.ckpt".format(args.resume)
-    resume = os.path.join(args.exp_dir, ckpt)
-    model  = CombinedModelSCM.load_from_checkpoint(resume).cuda().eval()
+    ckpt   = f"{args.resume}.ckpt" if args.resume == "last" else f"epoch={args.resume}.ckpt"
+    resume = os.path.join(args.exp_dir,"checkpoints", ckpt)
 
-    conditions_file = specs.get("conditions_file", "conditions_scm.npz")
-    time_steps      = np.arange(ds["time_start"], ds["time_end"], ds["time_step"])
+    time_steps = np.arange(ds["time_start"], ds["time_end"], ds["time_step"])
 
-    # ------------------------------------------------------------------
+
+    # ── sequence_completion_training ─────────────────────────────────────────
     if args.task == "sequence_completion_training":
-        base_path = os.path.join(args.exp_dir, "sequence_completion_training")
+        training_id = 1
+        model = CombinedModelSCM.load_from_checkpoint(resume).cuda().eval()
+        demography = _load_demography(specs)
+        base_path  = os.path.join(args.exp_dir, "sequence_completion_training")
         os.makedirs(base_path, exist_ok=True)
 
         train_files = get_split_filenames(json.load(open(specs["TrainSplit"])), specs)
-        subject_idx = 0
-        id_name     = train_files[subject_idx]
-        shape_code  = model.lat_vecs.weight.data[subject_idx]
-        condition   = _load_condition(specs["data_path"], id_name, conditions_file).cuda()
-        concat_code = _concat_code(model, condition, shape_code)
+        id_name     = train_files[training_id]  
+        shape_code  = model.lat_vecs.weight.data[training_id]
+        condition   = _condition_tensor(demography, id_name, model.device)
 
-        for t in time_steps:
-            reconstruct_timeseries(
-                model, concat_code, args.retrieval_res, base_path,
-                f"{id_name}_{t}", t=t, ds=ds,
-            )
+        with torch.no_grad():
+            concat_code = _concat_code(model, condition, shape_code)
+            for t in time_steps:
+                reconstruct_timeseries(
+                    model, concat_code, args.retrieval_res, base_path,
+                    f"{id_name}_{t}", t=t, ds=ds,
+                )
 
-    # ------------------------------------------------------------------
+    # ── sequence_completion_test ──────────────────────────────────────────────
     elif args.task == "sequence_completion_test":
-        base_path = os.path.join(args.exp_dir, "sequence_completion_test")
-        os.makedirs(base_path, exist_ok=True)
+        """
+        Freeze contract:
+          • SdfDecoder     — frozen  (test=True in __init__)
+          • ClinicalSCM    — frozen  (test=True in __init__)
+          • Projection MLP — frozen  (test=True in __init__)
+          • lat_vecs       — optimised, one slot per test subject
 
-        test_epochs  = specs["test_specs"]["test_epochs"]
-        test_split   = json.load(open(specs["TestSplit"], "r"))
+        Each subject's latent is initialised fresh and optimised for
+        test_epochs gradient steps on the single observed timeframe.
+        """
+        test_epochs = specs["test_specs"]["test_epochs"]
+        test_split  = json.load(open(specs["TestSplit"], "r"))
+        test_files  = get_split_filenames(test_split, specs)
+        n_test      = len(test_files)
 
-        test_dataset = DistanceSamplesLoader_wConditions(
-            specs["data_path"], test_split, test=True,
-            n_samples_test=ds["test_samples_per_timestep"],
-            test_timeframe=ds["test_timeframe"],
-            time_normalization=ds["time_normalization"],
-            cache_in_memory=ds.get("cache_in_memory", False),
-            conditions_file=conditions_file,
-        )
-        n_test = len(test_dataset)
-        test_dataloader = torch.utils.data.DataLoader(
-            test_dataset, batch_size=1, num_workers=1,
-            drop_last=True, shuffle=True, pin_memory=True, persistent_workers=True,
-        )
-
-        callback     = ModelCheckpoint(
-            dirpath=args.exp_dir, filename='{test_time}',
-            save_top_k=-1, save_last=False, every_n_epochs=test_epochs,
-        )
-        wandb_logger = WandbLogger(project="SpatioTemporalHeart_SCM")
-
-        trained_state = torch.load(resume)["state_dict"]
+        # Load decoder + SCM weights from training checkpoint.
+        # lat_vecs is intentionally re-initialised for test subjects (strict=False
+        # silently ignores the size mismatch vs. training num_examples).
+        trained_state = torch.load(resume, map_location="cpu")["state_dict"]
         test_model    = CombinedModelSCM(specs, test=True, n_subjects=n_test)
         test_model.load_state_dict(trained_state, strict=False)
 
+        # Verify the freeze contract
+        assert not any(p.requires_grad for p in test_model.sdf_model.parameters()), \
+            "SdfDecoder should be frozen in test mode"
+        assert not any(p.requires_grad for p in test_model.condition_encoder.parameters()), \
+            "condition_encoder (SCM + projector) should be frozen in test mode"
+        assert any(p.requires_grad for p in test_model.lat_vecs.parameters()), \
+            "lat_vecs should be trainable in test mode"
+
+        print(f"\nTest-time optimisation: {n_test} subjects × {test_epochs} epochs")
+        print("  Frozen  : SdfDecoder, ClinicalSCM, projection MLP")
+        print("  Trained : lat_vecs (one slot per subject)\n")
+
+        # Each epoch iterates over all test subjects once (one gradient step per
+        # subject per epoch). max_epochs=test_epochs gives exactly test_epochs
+        # gradient steps per subject latent.
+        test_dataloader = _make_dataloader(
+            specs, test_split, test_mode=True,
+            n_samples_test=ds["test_samples_per_timestep"],
+            test_timeframe=ds["test_timeframe"],
+            batch_size=1, workers=1, shuffle=True,
+        )
+
+        wandb_logger = WandbLogger(project="SpatioTemporalHeart_SCM")
         trainer = pl.Trainer(
-            accelerator='gpu', devices=-1, precision=32,
-            max_epochs=specs["num_epochs"] + test_epochs,
-            callbacks=[callback],
+            accelerator="gpu", devices=-1, precision=32,
+            max_epochs=test_epochs,          # exactly test_epochs steps per subject
             logger=wandb_logger, log_every_n_steps=1,
         )
         trainer.fit(model=test_model, train_dataloaders=test_dataloader, ckpt_path=None)
 
-        test_model.eval()
-        test_model = test_model.to("cuda:0")
-        test_files = get_split_filenames(test_split, specs)
-
-        for sample_idx in range(n_test):
-            id_name    = test_files[sample_idx]
-            shape_code = test_model.lat_vecs.weight.data[sample_idx]
-            condition  = _load_condition(specs["data_path"], id_name, conditions_file).to("cuda:0")
-            concat_code = _concat_code(test_model, condition, shape_code)
-
-            np.savez(
-                os.path.join(base_path, f"{id_name}_latent.npz"),
-                code=concat_code.cpu().numpy(),
-            )
-            for t in time_steps:
-                reconstruct_timeseries(
-                    test_model, concat_code, args.retrieval_res, base_path,
-                    f"{id_name}_{t}", t=t, ds=ds,
-                )
-
-    # ------------------------------------------------------------------
-    elif args.task == "sequence_generation":
-        base_path = os.path.join(args.exp_dir, "sequence_generation")
+        # ── Reconstruct full sequences with optimised latents ────────────────
+        base_path = os.path.join(args.exp_dir, "sequence_completion_test")
         os.makedirs(base_path, exist_ok=True)
 
-        n_examples = specs.get("generation_specs", {}).get("n_examples", 5)
+        test_model.eval()
+        demography = _load_demography(specs)
 
-        # Fit a Gaussian over training shape codes for sampling
-        data             = model.lat_vecs.weight.data.detach().cpu()
-        estimated_mean   = data.mean(dim=0)
-        estimated_cov    = torch.matmul((data - estimated_mean).T, (data - estimated_mean)) / data.size(0)
-        mvn              = torch.distributions.MultivariateNormal(estimated_mean, estimated_cov)
+        with torch.no_grad():
+            for sample_idx, id_name in enumerate(test_files):
+                # lat_vecs[sample_idx] is the latent optimised for this subject
+                shape_code  = test_model.lat_vecs.weight.data[sample_idx]
+                condition   = _condition_tensor(demography, id_name, test_model.device)
+                concat_code = _concat_code(test_model, condition, shape_code)
 
-        # Specified condition: build raw condition vector from specs
-        gen_cond_raw = specs.get("generation_specs", {}).get("condition_raw")
+                # Save latent for downstream use (e.g. sequence_counterfactual)
+                np.savez(
+                    os.path.join(base_path, f"{id_name}_latent.npz"),
+                    code=concat_code.cpu().numpy(),
+                )
+                for t in time_steps:
+                    reconstruct_timeseries(
+                        test_model, concat_code, args.retrieval_res, base_path,
+                        f"{id_name}_{t}", t=t, ds=ds,
+                    )
+
+    # ── sequence_generation ──────────────────────────────────────────────────
+    elif args.task == "sequence_generation":
+        model = CombinedModelSCM.load_from_checkpoint(resume).cuda().eval()
+        demography = _load_demography(specs)
+        base_path  = os.path.join(args.exp_dir, "sequence_generation")
+        os.makedirs(base_path, exist_ok=True)
+
+        gen_specs    = specs.get("generation_specs", {})
+        n_examples   = gen_specs.get("n_examples", 5)
+        gen_cond_raw = gen_specs.get("condition_raw")
         if gen_cond_raw is None:
             raise ValueError(
-                "specs['generation_specs']['condition_raw'] must be provided for "
-                "sequence_generation. It is a dict {node_name: value} in natural units."
+                "Set specs['generation_specs']['condition_raw'] to a dict "
+                "{node_name: value} in natural units (e.g. age, sbp, bmi …)."
             )
-        node_order = specs["scm_node_order"]
+
+        node_order    = specs["scm_node_order"]
         condition_vec = torch.tensor(
             [gen_cond_raw[n] for n in node_order], dtype=torch.float32
-        ).cuda()
+        ).to(model.device)
 
-        cond_code = model.condition_encoder(condition_vec.unsqueeze(0)).squeeze(0)
-
-        for ex in range(n_examples):
-            shape_code  = mvn.sample((1,)).squeeze().cuda()
-            concat_code = torch.cat([cond_code, shape_code], dim=0)
-
-            np.savez(
-                os.path.join(base_path, f"{ex}_latent.npz"),
-                code=concat_code.cpu().numpy(),
-            )
-            for t in time_steps:
-                reconstruct_timeseries(
-                    model, concat_code, args.retrieval_res, base_path,
-                    f"{ex}_{str(t).zfill(2)}", t=t, ds=ds,
-                )
-
-    # ------------------------------------------------------------------
-    elif args.task == "sequence_generation_similarconditions":
-        base_path = os.path.join(args.exp_dir, "sequence_generation_similarconditions")
-        os.makedirs(base_path, exist_ok=True)
-
-        n_examples   = specs.get("generation_specs", {}).get("n_examples", 1)
-        test_files   = get_split_filenames(json.load(open(specs["TestSplit"], "r")), specs)
-
+        # Fit a Gaussian to the training shape codes for plausible sampling
         data           = model.lat_vecs.weight.data.detach().cpu()
         estimated_mean = data.mean(dim=0)
-        estimated_cov  = torch.matmul((data - estimated_mean).T, (data - estimated_mean)) / data.size(0)
+        estimated_cov  = (data - estimated_mean).T @ (data - estimated_mean) / data.size(0)
         mvn            = torch.distributions.MultivariateNormal(estimated_mean, estimated_cov)
 
-        for id_name in test_files:
-            condition   = _load_condition(specs["data_path"], id_name, conditions_file).cuda()
-            cond_code   = model.condition_encoder(condition.unsqueeze(0)).squeeze(0)
-
+        with torch.no_grad():
+            cond_code = model.condition_encoder(condition_vec.unsqueeze(0)).squeeze(0)
             for ex in range(n_examples):
-                shape_code  = mvn.sample((1,)).squeeze().cuda()
+                shape_code  = mvn.sample((1,)).squeeze().to(model.device)
                 concat_code = torch.cat([cond_code, shape_code], dim=0)
-
+                np.savez(os.path.join(base_path, f"{ex}_latent.npz"),
+                         code=concat_code.cpu().numpy())
                 for t in time_steps:
                     reconstruct_timeseries(
                         model, concat_code, args.retrieval_res, base_path,
-                        f"{id_name}_{str(ex).zfill(2)}_{str(t).zfill(2)}", t=t, ds=ds,
+                        f"{ex}_{str(t).zfill(2)}", t=t, ds=ds,
                     )
 
-    # ------------------------------------------------------------------
-    elif args.task == "sequence_counterfactual":
-        """
-        For each test subject:
-          1. Load their observed condition and shape code.
-          2. For each intervention defined in specs["counterfactual_specs"]["interventions"]:
-               a. Compute counterfactual condition latent via SCM three-step procedure.
-               b. Reconstruct the cardiac sequence under the intervened demographics.
-          Outputs are saved alongside the factual reconstruction for comparison.
-        """
-        base_path = os.path.join(args.exp_dir, "sequence_counterfactual")
+    # ── sequence_generation_similarconditions ────────────────────────────────
+    elif args.task == "sequence_generation_similarconditions":
+        model = CombinedModelSCM.load_from_checkpoint(resume).cuda().eval()
+        demography = _load_demography(specs)
+        base_path  = os.path.join(args.exp_dir, "sequence_generation_similarconditions")
         os.makedirs(base_path, exist_ok=True)
 
-        cf_specs     = specs.get("counterfactual_specs", {})
-        interventions = cf_specs.get("interventions", [])
-        if not interventions:
-            raise ValueError("No interventions defined in specs['counterfactual_specs']['interventions']")
+        n_examples = specs.get("generation_specs", {}).get("n_examples", 1)
+        test_files = get_split_filenames(json.load(open(specs["TestSplit"], "r")), specs)
 
-        test_files   = get_split_filenames(json.load(open(specs["TestSplit"], "r")), specs)
-        n_subjects   = cf_specs.get("n_subjects", len(test_files))
+        data           = model.lat_vecs.weight.data.detach().cpu()
+        estimated_mean = data.mean(dim=0)
+        estimated_cov  = (data - estimated_mean).T @ (data - estimated_mean) / data.size(0)
+        mvn            = torch.distributions.MultivariateNormal(estimated_mean, estimated_cov)
 
-        # Shape codes come from the trained model's lat_vecs if available,
-        # otherwise fall back to a zero code (require sequence_completion_test first).
-        have_test_latents = model.lat_vecs.weight.shape[0] == len(test_files)
+        with torch.no_grad():
+            for id_name in test_files:
+                condition = _condition_tensor(demography, id_name, model.device)
+                cond_code = model.condition_encoder(condition.unsqueeze(0)).squeeze(0)
+                for ex in range(n_examples):
+                    shape_code  = mvn.sample((1,)).squeeze().cuda()
+                    concat_code = torch.cat([cond_code, shape_code], dim=0)
+                    for t in time_steps:
+                        reconstruct_timeseries(
+                            model, concat_code, args.retrieval_res, base_path,
+                            f"{id_name}_{str(ex).zfill(2)}_{str(t).zfill(2)}", t=t, ds=ds,
+                        )
 
-        for sample_idx, id_name in enumerate(test_files[:n_subjects]):
-            condition = _load_condition(specs["data_path"], id_name, conditions_file).cuda()
+    # ── sequence_counterfactual ──────────────────────────────────────────────
+    elif args.task == "sequence_counterfactual":
+        """
+        Where to specify interventions
+        ───────────────────────────────
+        CLI  : --intervention sbp=180        (single scenario, value is float)
+               --intervention sbp=180,bmi=35 (multiple nodes in one scenario)
+               Overrides specs.json when provided.
 
-            if have_test_latents:
-                shape_code = model.lat_vecs.weight.data[sample_idx]
-            else:
-                # Fall back: load latent saved by sequence_completion_test
-                latent_path = os.path.join(
-                    args.exp_dir, "sequence_completion_test", f"{id_name}_latent.npz"
+        JSON : experiments/experiment_scm/specs.json
+               "counterfactual_specs": {
+                 "n_subjects": 10,
+                 "interventions": [
+                   {"sbp": 180},
+                   {"sbp": 110},
+                   {"bmi": 35}
+                 ]
+               }
+               Each dict in the list is a separate scenario run for every subject.
+        """
+        model = CombinedModelSCM.load_from_checkpoint(resume).cuda().eval()
+        demography = _load_demography(specs)
+        base_path  = os.path.join(args.exp_dir, "sequence_counterfactual")
+        os.makedirs(base_path, exist_ok=True)
+
+        # Resolve interventions: CLI overrides specs.json
+        if args.intervention:
+            interventions = [args.intervention]  # already parsed to dict
+        else:
+            cf_specs      = specs.get("counterfactual_specs", {})
+            interventions = cf_specs.get("interventions", [])
+            if not interventions:
+                raise ValueError(
+                    "No interventions found. Either pass --intervention node=value "
+                    "or set specs['counterfactual_specs']['interventions']."
                 )
-                if os.path.exists(latent_path):
-                    saved = np.load(latent_path)["code"]
-                    # saved = [cond_latent | shape_latent] concatenated
-                    shape_code = torch.tensor(
-                        saved[model.condition_latent_size:], dtype=torch.float32
-                    ).cuda()
-                else:
-                    print(f"  No latent found for {id_name}. Run sequence_completion_test first.")
-                    continue
 
-            # Factual reconstruction
-            factual_code = _concat_code(model, condition, shape_code)
-            for t in time_steps:
-                reconstruct_timeseries(
-                    model, factual_code, args.retrieval_res, base_path,
-                    f"{id_name}_factual_{str(t).zfill(2)}", t=t, ds=ds,
-                )
+        cf_specs   = specs.get("counterfactual_specs", {})
+        test_files = get_split_filenames(json.load(open(specs["TestSplit"], "r")), specs)
+        n_subjects = cf_specs.get("n_subjects", len(test_files))
 
-            # Counterfactual reconstructions
-            for interv in interventions:
-                interv_label = "_".join(f"{k}{v}" for k, v in interv.items())
-                print(f"  {id_name}  do({interv_label})")
+        print(f"\nCounterfactual generation — {n_subjects} subjects")
+        for interv in interventions:
+            label = ", ".join(f"do({k}={v})" for k, v in interv.items())
+            print(f"  Scenario: {label}")
+        print()
 
-                cf_cond_code = model.condition_encoder.counterfactual_encode(
-                    condition.unsqueeze(0), interv
-                ).squeeze(0)
-                cf_concat = torch.cat([cf_cond_code, shape_code.to(model.device)], dim=0)
+        with torch.no_grad():
+            for sample_idx, id_name in enumerate(test_files[:n_subjects]):
+                condition  = _condition_tensor(demography, id_name, model.device)
+                shape_code = _load_shape_code(model, args.exp_dir, sample_idx, id_name)
 
+                # Factual reconstruction (observed demographics, optimised shape)
+                factual_code = _concat_code(model, condition, shape_code)
                 for t in time_steps:
                     reconstruct_timeseries(
-                        model, cf_concat, args.retrieval_res, base_path,
-                        f"{id_name}_{interv_label}_{str(t).zfill(2)}", t=t, ds=ds,
+                        model, factual_code, args.retrieval_res, base_path,
+                        f"{id_name}_factual_{str(t).zfill(2)}", t=t, ds=ds,
                     )
+
+                # Counterfactual reconstructions (intervened demographics, same shape)
+                for interv in interventions:
+                    interv_label = "_".join(f"{k}{v}" for k, v in interv.items())
+                    print(f"  {id_name}  do({interv_label})")
+
+                    cf_cond = model.condition_encoder.counterfactual_encode(
+                        condition.unsqueeze(0), interv
+                    ).squeeze(0)
+                    cf_concat = torch.cat([cf_cond, shape_code], dim=0)
+                    for t in time_steps:
+                        reconstruct_timeseries(
+                            model, cf_concat, args.retrieval_res, base_path,
+                            f"{id_name}_{interv_label}_{str(t).zfill(2)}", t=t, ds=ds,
+                        )
 
     else:
         raise ValueError(
@@ -319,15 +468,41 @@ def test(args, specs, ds):
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _parse_intervention(s):
+    """
+    Parse 'sbp=180' or 'sbp=180,bmi=35' into a dict {node: float}.
+    Called by argparse for --intervention.
+    """
+    result = {}
+    for pair in s.split(","):
+        pair = pair.strip()
+        if "=" not in pair:
+            raise argparse.ArgumentTypeError(
+                f"Invalid intervention '{pair}'. Expected format: node=value "
+                "(e.g. sbp=180 or sbp=180,bmi=35)"
+            )
+        key, val = pair.split("=", 1)
+        try:
+            result[key.strip()] = float(val.strip())
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"Value for '{key}' must be numeric, got '{val}'."
+            )
+    return result
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SCM-conditioned INR inference")
+    parser = argparse.ArgumentParser(
+        description="SCM-conditioned INR inference",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "--exp_dir", "-e", default="./experiments/experiment_scm/",
         help="Experiment directory containing specs.json.",
     )
     parser.add_argument(
         "--resume", "-r", default="last",
-        help="Checkpoint to load: integer epoch or 'last'.",
+        help="Checkpoint to load: integer epoch number or 'last'.",
     )
     parser.add_argument(
         "--task", "-t", default="sequence_completion_test",
@@ -335,6 +510,17 @@ if __name__ == "__main__":
             "sequence_completion_training | sequence_completion_test | "
             "sequence_generation | sequence_generation_similarconditions | "
             "sequence_counterfactual"
+        ),
+    )
+    parser.add_argument(
+        "--intervention",
+        type=_parse_intervention,
+        default=None,
+        metavar="node=value[,node=value…]",
+        help=(
+            "Counterfactual intervention for sequence_counterfactual. "
+            "Examples: --intervention sbp=180  |  --intervention sbp=180,bmi=35. "
+            "Overrides specs['counterfactual_specs']['interventions'] when provided."
         ),
     )
     parser.add_argument("--retrieval_res", "-res", default=128, type=int)

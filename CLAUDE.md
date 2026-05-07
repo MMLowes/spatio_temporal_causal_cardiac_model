@@ -2,7 +2,6 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Project Overview
 
 This codebase learns a continuous **4D signed distance field (SDF)** representation of the cardiac cycle, conditioned on patient demographics. The central research goal is to integrate a **structural causal model (SCM)** of clinical variables with the 4D INR auto-decoder so that the demographic conditioning is causally grounded and supports counterfactual generation (e.g. "how would this patient's heart look if their SBP were 180 mmHg?").
 
@@ -19,17 +18,24 @@ The baseline should remain runnable for ablation studies. New features go into t
 
 ## Environment Setup
 
-```bash
-# Original environment (baseline model, Python 3.7)
-conda env create -f environment.yml
-conda activate hyper1
+**Requirements:** Python 3.12, NVIDIA driver ≥ 525 (CUDA 12.x), PyTorch 2.4+.
 
-# Causal module (Python ≥ 3.9, needed for zuko)
-pip install zuko pytorch-lightning pytest
+```bash
+# 1. Install PyTorch from the CUDA index matching your driver (cu124, cu126, …)
+pip install torch --index-url https://download.pytorch.org/whl/cu126
+
+# 2. Install everything else
+pip install -r requirements.txt
 ```
 
-Key baseline dependencies: Python 3.7, PyTorch 1.13.1, CUDA 11.7, pytorch-lightning 1.5.10.
-The causal module runs on the system Python (≥ 3.9) with a current PyTorch.
+Key dependencies: Python 3.12, PyTorch 2.4+, pytorch-lightning 2.x, zuko 1.x.
+
+> **GPU:** Tested on RTX 4090 (driver 565, CUDA 12.7).
+> Do **not** install `torchvision` — the project doesn't use it, and mismatched
+> PyPI wheels break `pytorch-lightning`'s import with `operator torchvision::nms does not exist`.
+
+> **Conda env:** The project uses the `causal` conda env (Python 3.11). Activate with
+> `conda activate causal` before running any training or test scripts.
 
 ---
 
@@ -71,8 +77,8 @@ raw_conditions  →  ClinicalSCM.abduct()  →  ε per node  →  projection MLP
 
 **Stage 2 — projection**: A small MLP maps the concatenated ε vector (one scalar per trained SCM node) to `condition_latent_size`.
 
-**Condition vector format** (`conditions_scm.npz["cond"]`, n_nodes elements):
-Raw natural-unit values in `scm_node_order` (years, mmHg, 0/1 — no binning, no normalisation).
+**Condition vector format** — read from the shared demography CSV (`demography_csv` in specs):
+One row per subject, columns in `scm_node_order`, raw natural units (years, mmHg, 0/1 — no binning, no normalisation). CSV column names are mapped to SCM node names via `column_mapping` where they differ.
 
 **Model class**: `CombinedModelSCM` (`models/causal/combined_model_scm.py`)
 
@@ -84,11 +90,54 @@ Both the SCM and the projection MLP are trained jointly with the INR:
 L = L_SDF  +  λ_reg · L_shape_reg  +  λ_mle · L_SCM_MLE
 ```
 
-- `L_SDF` — clamped L1 SDF reconstruction loss. Gradient flows all the way through the projection MLP and the SCM's abduction path (NSF inverses, binary MLPs), teaching the SCM what demographics matter for cardiac shape.
-- `L_shape_reg` — L2 norm on shape latent codes (DeepSDF-style).
-- `L_SCM_MLE` — negative tabular log-likelihood under the SCM factorization. Keeps the SCM causally calibrated while `L_SDF` adapts it for shape prediction. Disable with `scm_mle_weight: 0`.
+- `L_SDF` — clamped L1 SDF reconstruction loss.
+- `L_shape_reg` — L2 norm on shape latent codes (DeepSDF-style), ramped in over `reg_warmup_epochs`.
+- `L_SCM_MLE` — negative tabular log-likelihood under the SCM factorisation. Keeps the SCM causally calibrated while `L_SDF` adapts it for shape prediction. Disable with `scm_mle_weight: 0`.
 
-SCM mechanisms train at `scm_lr` (default 0.1 × `sdf_lr`) to protect causal structure from large SDF-driven updates.
+**Gradient paths** (both reach the SCM mechanisms):
+
+```
+L_SDF → sdf_model → condition_latent → projector → ε_vec → scm.abduct()
+                                                              └── NSF inverses, binary MLPs
+
+L_SCM_MLE → scm.log_prob() → NSF forward, binary MLPs
+```
+
+SCM mechanisms train at `scm_lr` (default 0.1 × `sdf_lr`) — a lower rate than the SDF decoder and projector to protect causal structure from large SDF-driven updates.
+
+`logprob_loss` (CDF regularisation on shape codes) is computed and **logged for monitoring only** — it is not added to `total_loss`. This matches the original baseline behaviour.
+
+#### Test-time optimisation — freeze contract
+
+`sequence_completion_test` uses `CombinedModelSCM(specs, test=True, n_subjects=n_test)`. The freeze contract is enforced in `__init__` when `test=True`:
+
+| Component | Training | Test-time optimisation |
+|-----------|----------|----------------------|
+| `lat_vecs` | ✓ trained | ✓ **only parameter optimised** |
+| `SdfDecoder` | ✓ trained | ✗ frozen (`requires_grad=False`) |
+| `SCMConditionEncoder` (SCM + projector) | ✓ trained | ✗ frozen (`requires_grad=False`) |
+
+Each test subject has its own latent slot (`lat_vecs[dataset_index]`). The DataLoader shuffle during optimisation does **not** break the index mapping — `x["index"]` from `__getitem__` is always the stable dataset index, regardless of shuffle order. After `test_epochs` epochs of optimisation, `lat_vecs[i]` holds the optimised latent for the i-th subject in the test split.
+
+The SCM runs in inference mode during test-time optimisation (forward pass only, no weight updates) to produce the condition latent from each subject's demographics.
+
+#### Counterfactual intervention specification
+
+Interventions for `sequence_counterfactual` can be set in two ways (CLI overrides specs.json):
+
+```bash
+# CLI — single scenario, one or more nodes at once
+python test_scm.py ... --task sequence_counterfactual --intervention sbp=180
+python test_scm.py ... --task sequence_counterfactual --intervention sbp=180,bmi=35
+
+# specs.json — multiple scenarios run in one pass
+"counterfactual_specs": {
+  "n_subjects": 10,
+  "interventions": [{"sbp": 180}, {"sbp": 110}, {"bmi": 35}]
+}
+```
+
+Each scenario produces a factual reconstruction (observed demographics) and a counterfactual reconstruction (intervened demographics) for every test subject, keeping the shape latent fixed.
 
 #### Counterfactual generation
 
@@ -104,7 +153,7 @@ python data/sample_distances_time.py --config data/data_config.json
 ```
 Edit `data/data_config.json` for input/output paths, template subject (`align_to`), and sampling parameters. Produces `samples_<tt>.npz` files per subject per time frame.
 
-For the causal model, also prepare `conditions_scm.npz` per subject with raw clinical values in `scm_node_order` (see `experiments/experiment_scm/specs.json`).
+For the causal model, demographics are loaded from the shared CSV (`demography_csv` in specs) — no per-subject condition files are needed.
 
 ### Baseline model
 ```bash
@@ -144,9 +193,20 @@ Training logs to W&B project `"SpatioTemporalHeart_SCM"`. Counterfactual interve
 ## Data Format
 
 Each subject folder under `data_path` contains:
-- `samples_<tt>.npz` per time frame (`samples_00.npz`, `samples_05.npz`, …, `samples_95.npz`). Each `.npz` has `pos` and `neg` arrays with columns `[x, y, z, sdf, time]`. ~210k points per frame; dataloader draws `train_samples_per_timestep` randomly per step.
-- **Baseline**: `conditions_v2.npz["cond"]` — 7–9-element encoded vector `[gender, age_bin0…4, bp_normalized]`.
-- **Causal**: `conditions_scm.npz["cond"]` — n_nodes-element raw vector in `scm_node_order` (natural units: years, mmHg, 0/1). No binning or normalisation — the SCM handles that internally.
+- `samples_<tt>.npz` per time frame (`samples_00.npz`, `samples_05.npz`, …, `samples_95.npz`). Each `.npz` has `pos` and `neg` arrays with columns `[x, y, z, sdf, time]`. ~210k points per frame; the dataloader draws `train_samples_per_timestep` randomly per step.
+- **Baseline only**: `conditions_v2.npz["cond"]` — 7–9-element encoded vector `[gender, age_bin0…4, bp_normalized]`, loaded per-subject from disk.
+
+**Causal model — shared demography CSV:**
+Demographics are loaded once from a single CSV (no per-subject npz files needed):
+
+| Spec key | Purpose |
+|----------|---------|
+| `demography_csv` | Absolute path to the CSV (`/storage/DTU-CFA-2-v2/LALAAPV/DTU-CFA2_V2_demography.csv`) |
+| `subject_id_col` | Column whose values match the instance names in the split files (`"pseudo_id"` for this dataset) |
+| `scm_node_order` | List of SCM node names in the order they appear in the condition vector |
+| `column_mapping` | Optional `{scm_node: csv_column}` dict for name mismatches (e.g. `{"hr": "HR", "diabetes": "diabets", "smoking": "smoker"}`) |
+
+CSV columns must include one column per `scm_node_order` entry in raw natural units (years, mmHg, 0/1 — no binning, no normalisation). The SCM handles standardisation internally. The dataloader validates at startup that every subject in the split is present in the CSV and raises a clear `KeyError` if any are missing.
 
 Data splits (`data/splits/train.json`, `val.json`, `test.json`): nested `{"acronym": {"LALAA": ["ID0001", …]}}`. Keys set in `specs.json` as `split_dataset` / `split_class`.
 
@@ -185,7 +245,9 @@ All hyperparameters live in `experiments/<name>/specs.json`.
 | `scm_mle_weight` | Weight for auxiliary tabular NLL term (default `0.1`) |
 | `latent_specs.scm_lr` | LR for SCM mechanisms (default 0.1 × `sdf_lr`) |
 | `condition_model_specs.projection_hidden` | Hidden dim of projection MLP (optional) |
-| `conditions_file` | Filename of per-subject condition npz (default `conditions_scm.npz`) |
+| `demography_csv` | Absolute path to the shared demography CSV |
+| `subject_id_col` | CSV column matching split-file instance names (`"pseudo_id"` for this dataset) |
+| `column_mapping` | `{scm_node: csv_column}` for name mismatches; only differing entries needed |
 | `generation_specs.condition_raw` | Natural-unit dict for `sequence_generation` task |
 | `counterfactual_specs.interventions` | List of `{node: value}` dicts for `sequence_counterfactual` |
 
@@ -193,7 +255,18 @@ All hyperparameters live in `experiments/<name>/specs.json`.
 
 ## Dataloader
 
-`DistanceSamplesLoader_wConditions` (`dataloader/distancesamples_loader.py`) opens all `.npz` files once at `__init__` using `mmap_mode='r'`. The `conditions_file` parameter (default `"conditions_v2.npz"`) controls which condition file is loaded — pass `"conditions_scm.npz"` for the causal model.
+`DistanceSamplesLoader_wConditions` (`dataloader/distancesamples_loader.py`) opens all SDF sample `.npz` files once at `__init__` using `mmap_mode='r'`.
+
+Two demographic modes, selected by which constructor arguments are provided:
+
+| Mode | Key args | Used by |
+|------|----------|---------|
+| **CSV** (causal) | `demography_csv`, `subject_id_col`, `scm_node_order`, `column_mapping` | `train_scm.py`, `test_scm.py` |
+| **NPZ** (baseline) | `conditions_file` (default `"conditions_v2.npz"`) | `Train.py`, `Test.py` |
+
+In CSV mode the dataloader validates at startup that every subject in the split has a row in the CSV and raises a `KeyError` listing missing subjects if not.
+
+The `"index"` key in each batch is the **stable dataset index** (position of the subject in the split file). `lat_vecs[index]` always maps to the correct subject regardless of DataLoader shuffle order — the shuffle only changes the order subjects are processed within an epoch.
 
 Set `"cache_in_memory": true` only for small datasets (≲100 subjects).
 

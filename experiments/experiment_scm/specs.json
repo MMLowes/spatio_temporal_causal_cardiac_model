@@ -14,14 +14,20 @@
   "seed": 42,
 
   "scm_spec_path":   "configs/scm/cardiac_scm_v1.json",
-  "scm_weights_path": "experiments/experiment_scm/scm_weights.pth",
+  "scm_weights_path": null,
 
-  "scm_node_order": ["age", "sex", "smoking", "bmi", "diabetes", "hr", "sbp"],
+  "scm_node_order": ["age", "female", "smoking", "bmi", "diabetes", "hr", "sbp"],
+
+  "demography_csv":  "/storage/DTU-CFA-2-v2/LALAAPV/DTU-CFA2_V2_demography.csv",
+  "subject_id_col":  "pseudo_id",
+  "column_mapping": {
+    "smoking":  "smoker",
+    "diabetes": "diabets",
+    "hr":       "HR"
+  },
 
   "freeze_scm": false,
   "scm_mle_weight": 0.1,
-
-  "conditions_file": "conditions_scm.npz",
 
   "scm_fit_specs": {
     "epochs":     2000,
@@ -41,7 +47,7 @@
     "CodeRegularizationLambda": 1e-4,
     "ConditionRegularizationLambda": 1e-4,
     "clamp_value":             0.1,
-    "num_examples":            788,
+    "num_examples":            679,
     "n_conditions":              7
   },
 
@@ -65,7 +71,7 @@
     "time_start":               0,
     "time_end":               100,
     "time_step":                5,
-    "time_normalization":     100,
+    "time_encoding":        true,
     "train_samples_per_timestep": 800,
     "test_samples_per_timestep":  8000,
     "test_timeframe":           0,
@@ -78,6 +84,7 @@
     "lr_scheduler_gamma_test":   0.9,
     "test_latent_lr":            5e-3,
     "reg_warmup_epochs":         100,
+    "scm_mle_warmup_epochs":     200,
     "val_inner_steps":           200
   },
 
@@ -94,7 +101,7 @@
     "n_examples": 5,
     "condition_raw": {
       "age":      60.0,
-      "sex":       0.0,
+      "female":    0.0,
       "smoking":   0.0,
       "bmi":      25.0,
       "diabetes":  0.0,

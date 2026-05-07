@@ -128,11 +128,16 @@ class ClinicalSCM(nn.Module):
         validate_observations(df, self.spec)
 
         n = len(df)
-        n_val = max(1, int(n * val_frac))
-        rng = torch.Generator().manual_seed(0)
-        perm = torch.randperm(n, generator=rng).numpy()
-        df_val = df.iloc[perm[:n_val]].reset_index(drop=True)
-        df_train = df.iloc[perm[n_val:]].reset_index(drop=True)
+        if n<=10:
+            print(f"Warning: small dataset (n={n}), using all for both train and val.")
+            df_train = df
+            df_val = df
+        else:
+            n_val = max(1, int(n * val_frac))
+            rng = torch.Generator().manual_seed(0)
+            perm = torch.randperm(n, generator=rng).numpy()
+            df_val = df.iloc[perm[:n_val]].reset_index(drop=True)
+            df_train = df.iloc[perm[n_val:]].reset_index(drop=True)
 
         # Step 1: compute all standardization buffers before fitting anything
         for node in self.spec.trained_nodes:
@@ -176,7 +181,8 @@ class ClinicalSCM(nn.Module):
     def log_prob(self, observations: Dict[str, torch.Tensor]) -> torch.Tensor:
         """Joint log p(observations) under the DAG factorization. Returns (B,) tensor."""
         B = self._batch_size(observations)
-        total = torch.zeros(B)
+        device = self._device()
+        total = torch.zeros(B, device=device)
         for node in self.spec.trained_nodes:
             pa = self._pa_std_from_dict(observations, self._trained_parents(node), B)
             v = observations[node].float()
@@ -232,7 +238,7 @@ class ClinicalSCM(nn.Module):
             if node in intervention:
                 v = intervention[node]
                 if isinstance(v, (int, float)):
-                    v = torch.full((B,), float(v), dtype=torch.float32)
+                    v = torch.full((B,), float(v), dtype=torch.float32, device=self._device())
                 cf[node] = v.float()
             else:
                 pa = self._pa_std_from_dict(cf, self._trained_parents(node), B)

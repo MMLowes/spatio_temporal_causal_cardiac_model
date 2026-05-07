@@ -19,14 +19,13 @@ class SdfDecoder(nn.Module):
         xyz_in_all=None,
         use_tanh=False,
         latent_dropout=False,
+        time_encoding=False
     ):
         super(SdfDecoder, self).__init__()
 
-        def make_sequence():
-            return []
+        self.time_encoding = time_encoding
 
-        dims = [latent_size + 4] + dims + [1]
-
+        dims = [(latent_size + 5) if self.time_encoding else (latent_size + 4)] + dims + [1]
         self.num_layers = len(dims)
         self.norm_layers = norm_layers
         self.latent_in = latent_in
@@ -61,9 +60,7 @@ class SdfDecoder(nn.Module):
             ):
                 setattr(self, "bn" + str(layer), nn.LayerNorm(out_dim))
 
-        self.use_tanh = use_tanh
-        if use_tanh:
-            self.tanh = nn.Tanh()
+
         self.relu = nn.ReLU()
         #self.relu = nn.LeakyReLU(negative_slope=0.01)
 
@@ -74,10 +71,11 @@ class SdfDecoder(nn.Module):
     # input: N x (L+4)
     def forward(self, input):
         input = input.to(dtype=torch.float32)
-        xyz = input[:, -4:]
+        xyz = input[:, -5 if self.time_encoding else -4:]
 
-        if input.shape[1] > 4 and self.latent_dropout:
-            latent_vecs = input[:, :-4]
+
+        if input.shape[1] > 5 and self.latent_dropout:
+            latent_vecs = input[:, :-5 if self.time_encoding else -4]
             latent_vecs = F.dropout(latent_vecs, p=0.2, training=self.training)
             x = torch.cat([latent_vecs, xyz], 1)
         else:
@@ -90,9 +88,7 @@ class SdfDecoder(nn.Module):
             elif layer != 0 and self.xyz_in_all:
                 x = torch.cat([x, xyz], 1)
             x = lin(x)
-            # last layer Tanh
-            if layer == self.num_layers - 2 and self.use_tanh:
-                x = self.tanh(x)
+
             if layer < self.num_layers - 2:
                 if (
                     self.norm_layers is not None
@@ -105,7 +101,7 @@ class SdfDecoder(nn.Module):
                 if self.dropout is not None and layer in self.dropout:
                     x = F.dropout(x, p=self.dropout_prob, training=self.training)
 
-        if hasattr(self, "th"):
-            x = self.th(x)
+
+        x = self.th(x)
 
         return x

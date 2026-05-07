@@ -139,7 +139,7 @@ class SCMConditionEncoder(nn.Module):
         obs_dict = {node: conditions[:, i] for i, node in enumerate(self.scm_node_order)}
         interv_t = {
             k: (torch.full((B,), float(v), dtype=torch.float32, device=conditions.device)
-                if isinstance(v, (int, float)) else v.to(conditions.device))
+                if isinstance(v, (int, float)) else v.float().to(conditions.device))
             for k, v in intervention.items()
         }
         cf_obs = self.scm.counterfactual(obs_dict, interv_t)
@@ -192,6 +192,7 @@ class CombinedModelSCM(pl.LightningModule):
         self.cond_reg_weight       = ls["ConditionRegularizationLambda"]
         self.clamp_value           = ls["clamp_value"]
         self.reg_warmup_epochs     = opts["reg_warmup_epochs"]
+        self.scm_mle_warmup_epochs = opts.get("scm_mle_warmup_epochs", 0)
         self.inference_chunk_size  = recs["inference_chunk_size"]
         self.grid_extent           = recs["grid_extent"]
         self.scm_mle_weight        = specs.get("scm_mle_weight", 0.1)
@@ -208,6 +209,7 @@ class CombinedModelSCM(pl.LightningModule):
             dropout_prob=lms["dropout_prob"],
             norm_layers=lms["norm_layers"],
             latent_in=lms["latent_in"],
+            time_encoding=specs["data_specs"].get("time_encoding", False),
         )
 
         self.lat_vecs = nn.Embedding(embedding_size, self.shape_latent_size, max_norm=None)
@@ -295,6 +297,7 @@ class CombinedModelSCM(pl.LightningModule):
         pred_sdf  = torch.clamp(self.sdf_model(concat_input).squeeze(), -self.clamp_value, self.clamp_value)
         distances = torch.clamp(distances, -self.clamp_value, self.clamp_value)
 
+
         return pred_sdf, distances, index, pred_cond, conditions
 
     def train_latent(self, x):
@@ -307,8 +310,13 @@ class CombinedModelSCM(pl.LightningModule):
 
         reg_ramp = min(1.0, self.current_epoch / self.reg_warmup_epochs)
 
-        # Auxiliary tabular MLE loss — keeps SCM causally calibrated while the SDF
-        # loss adapts the abduction path for shape prediction.
+        # Ramp SCM MLE weight from 0 → scm_mle_weight to prevent it dominating
+        # reconstruction when the SCM starts from random initialisation.
+        if self.scm_mle_warmup_epochs > 0:
+            scm_mle_ramp = min(1.0, self.current_epoch / self.scm_mle_warmup_epochs)
+        else:
+            scm_mle_ramp = 1.0
+
         scm_nll = torch.tensor(0.0, device=self.device)
         if self.scm_mle_weight > 0 and not self.freeze_scm:
             scm_nll = -self.condition_encoder.scm_log_prob(conditions).mean()
@@ -316,18 +324,19 @@ class CombinedModelSCM(pl.LightningModule):
         total_loss = (
             l1_loss
             + self.reg_weight * reg_loss * reg_ramp
-            + self.scm_mle_weight * scm_nll
+            + self.scm_mle_weight * scm_mle_ramp * scm_nll
         )
 
         self.log_dict({
-            "total":                    total_loss,
-            "reconstruction":           l1_loss,
-            "regularization":           reg_loss,
-            "log_prob":                 logprob_loss,
-            "condition_regularization": condition_reg_loss,
-            "scm_nll":                  scm_nll,
-            "pred_min":                 pred_sdf.min(),
-            "pred_max":                 pred_sdf.max(),
+            "total":         total_loss,
+            "recon":         l1_loss,
+            "latent_reg":    reg_loss,
+            # "log_prob":      logprob_loss,
+            "condition_reg": condition_reg_loss,
+            "scm_nll":       scm_nll,
+            "scm_mle_ramp":  scm_mle_ramp,
+            "pred_min":      pred_sdf.min(),
+            "pred_max":      pred_sdf.max(),
         }, prog_bar=True, enable_graph=False)
 
         return total_loss
@@ -364,8 +373,12 @@ class CombinedModelSCM(pl.LightningModule):
                 self.loss_l1(pred, torch.clamp(dist_fit, -self.clamp_value, self.clamp_value)).backward()
                 inner_opt.step()
 
+        # Restore exactly the training-time requires_grad state.
+        # Projector is always trainable; SCM only when freeze_scm=False.
         self.sdf_model.requires_grad_(True)
-        self.condition_encoder.requires_grad_(True)
+        self.condition_encoder.projector.requires_grad_(True)
+        if not self.freeze_scm:
+            self.condition_encoder.scm.requires_grad_(True)
 
         n_eval = coords_eval.shape[0]
         inp_eval  = torch.cat([pred_cond.expand(n_eval, -1), z.detach().expand(n_eval, -1), coords_eval], dim=1)
@@ -404,9 +417,14 @@ class CombinedModelSCM(pl.LightningModule):
         g  = self.grid_extent
         ax = np.linspace(-g, g, retrieval_res)
         X, Y, Z = np.meshgrid(ax, ax, ax, indexing='ij')
-        T = np.ones_like(X.ravel()) * t
+        if self.hparams["specs"]["data_specs"].get("time_encoding", False):
+            T_cos = np.ones_like(X.ravel()) * np.cos(2 * np.pi * t / 100)
+            T_sin = np.ones_like(X.ravel()) * np.sin(2 * np.pi * t / 100)
+            samples       = torch.tensor(np.column_stack((X.ravel(), Y.ravel(), Z.ravel(), T_cos, T_sin)))
+        else:
+            T = np.ones_like(X.ravel()) * t
+            samples       = torch.tensor(np.column_stack((X.ravel(), Y.ravel(), Z.ravel(), T)))
 
-        samples       = torch.tensor(np.column_stack((X.ravel(), Y.ravel(), Z.ravel(), T)))
         num_samples   = retrieval_res ** 3
         latent_repeat = latent_code.unsqueeze(0).repeat_interleave(num_samples, dim=0)
         pred_sdf      = torch.zeros(num_samples)

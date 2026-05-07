@@ -1,0 +1,42 @@
+# ── PyTorch (CUDA build) ──────────────────────────────────────────────────────
+# Requires Python >= 3.9 and an NVIDIA driver supporting CUDA 12.x.
+# Install torch from the CUDA index matching your driver (cu124, cu126, …):
+#
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+#
+# Do NOT install torchvision from PyPI — the project does not use it, and
+# mismatched builds raise "operator torchvision::nms does not exist" which
+# also breaks pytorch-lightning's import.
+#
+# Then install the rest:
+#
+#   pip install -r requirements.txt
+#
+torch>=2.4.0
+
+# ── Training infrastructure ───────────────────────────────────────────────────
+pytorch-lightning>=2.0.0
+torchmetrics>=1.0.0
+
+# ── Causal module ─────────────────────────────────────────────────────────────
+zuko>=1.0.0        # Neural Spline Flows for SCM mechanisms
+pandas>=2.0.0      # Tabular data for ClinicalSCM.fit()
+
+# ── Scientific computing ──────────────────────────────────────────────────────
+numpy>=1.24.0
+scipy>=1.10.0
+
+# ── 3D geometry and medical imaging ──────────────────────────────────────────
+vtk>=9.2.0
+SimpleITK>=2.3.0
+pymeshlab>=2022.2
+plyfile>=0.9.0
+scikit-image>=0.21.0   # skimage.measure.marching_cubes
+
+# ── Experiment logging and visualisation ─────────────────────────────────────
+wandb>=0.16.0
+matplotlib>=3.7.0
+tqdm>=4.64.0
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+pytest>=7.0.0
