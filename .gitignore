@@ -26,10 +26,19 @@ lightning_logs/
 wandb/
 
 # Experiment outputs (meshes, volumes, reconstructions)
+experiments/*/checkpoints/
 experiments/*/sequence_completion_training/
 experiments/*/sequence_completion_test/
+experiments/*/sequence_completion_test_single/
+experiments/*/sequence_completion_test_full/
 experiments/*/sequence_generation/
 experiments/*/sequence_generation_similarconditions/
+experiments/*/latent_codes/
+experiments/*/latent_codes_full/
+experiments/*/counterfactual_analysis/
+experiments/*/counterfactual_analysis_full/
+
+
 
 # Data (large binary files — keep split JSONs and config)
 data/subjects/

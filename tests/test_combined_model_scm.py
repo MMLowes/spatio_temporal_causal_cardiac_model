@@ -421,3 +421,32 @@ def test_freeze_scm_sets_requires_grad_correctly():
     live_model = _make_model(freeze_scm=False)
     for p in live_model.condition_encoder.scm.parameters():
         assert p.requires_grad, "SCM parameter should be trainable"
+
+
+def test_test_mode_eval_contract():
+    """
+    In test mode, frozen submodules must stay in eval mode even after
+    Lightning calls model.train() at the start of each epoch.
+    sdf_model has dropout — being in train mode would make the latent
+    optimisation target a stochastic, non-deterministic decoder, producing
+    a noisier and suboptimal optimised latent code.
+    """
+    spec_path = _write_spec(ABC_SPEC)
+    specs = _minimal_specs(spec_path)
+    model = CombinedModelSCM(specs, test=True, n_subjects=4)
+
+    # Simulate what Lightning does at the start of each epoch
+    model.train()
+
+    assert model.lat_vecs.training, \
+        "lat_vecs should be in train mode (it is being optimised)"
+    assert not model.sdf_model.training, \
+        "sdf_model should stay in eval mode (frozen; has dropout)"
+    assert not model.condition_encoder.training, \
+        "condition_encoder should stay in eval mode (frozen)"
+
+    # Calling eval() on the whole model should not break the contract either
+    model.eval()
+    model.train()
+    assert not model.sdf_model.training
+    assert not model.condition_encoder.training

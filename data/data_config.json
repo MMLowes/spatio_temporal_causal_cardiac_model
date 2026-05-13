@@ -1,9 +1,9 @@
 {
-  "mesh_base": "/storage/DTU-CFA-2-v2/LALAAPV/mesh/",
-  "align_base": "/storage/DTU-CFA-2-v2/LALAAPV/aligned_mesh/",
-  "shape_diameter_path": "/storage/DTU-CFA-2-v2/LALAAPV/shape_diameter/",
-  "sample_base": "/storage/DTU-CFA-2-v2/LALAAPV/samples/",
-  "patient_ids_file": "/storage/DTU-CFA-2-v2/LALAAPV/patient_ids.txt",
+  "mesh_base": "/data/DTU-CFA-2-V2/LALAAPV/mesh/",
+  "align_base": "/data/DTU-CFA-2-V2/LALAAPV/aligned_mesh/",
+  "shape_diameter_path": "/data/DTU-CFA-2-V2/LALAAPV/shape_diameter/",
+  "sample_base": "/data/DTU-CFA-2-V2/LALAAPV/samples/",
+  "patient_ids_file": "/data/DTU-CFA-2-V2/LALAAPV/patient_ids.txt",
   "align_to": "SUBJECT_ID_TIME",
   "align_time": "0",
 
@@ -11,7 +11,7 @@
   "time_end": 100,
   "time_step": 5,
 
-  "global_scale": 0.01178938279155948,
+  "global_scale": 0.00764992,
   "scale_margin": 0.8,
 
   "n_uniform_samples": 10000,

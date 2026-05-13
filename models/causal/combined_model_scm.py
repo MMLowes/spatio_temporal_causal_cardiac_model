@@ -240,6 +240,20 @@ class CombinedModelSCM(pl.LightningModule):
             self.condition_encoder.requires_grad_(False)
 
     # ------------------------------------------------------------------
+    # Train/eval mode management
+    # ------------------------------------------------------------------
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.test:
+            # Keep frozen submodules in eval mode regardless of what Lightning
+            # does — sdf_model has dropout, which must be off so that the latent
+            # optimisation targets a deterministic, stable decoder mapping.
+            self.sdf_model.eval()
+            self.condition_encoder.eval()
+        return self
+
+    # ------------------------------------------------------------------
     # Lightning hooks
     # ------------------------------------------------------------------
 
@@ -434,7 +448,7 @@ class CombinedModelSCM(pl.LightningModule):
             inp  = torch.cat([latent_repeat[start:end], samples[start:end].to(self.device)], dim=1)
             pred_sdf[start:end] = self.sdf_model(inp).squeeze().detach().cpu()
 
-        return pred_sdf.reshape(retrieval_res, retrieval_res, retrieval_res).flip(0, 1)
+        return pred_sdf.reshape(retrieval_res, retrieval_res, retrieval_res)
 
     # ------------------------------------------------------------------
     # Utility

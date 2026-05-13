@@ -35,7 +35,6 @@ import argparse
 
 import numpy as np
 import pandas as pd
-from sympy import arg
 import torch
 import torch.utils.data
 import pytorch_lightning as pl
@@ -43,6 +42,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor
 from pytorch_lightning.loggers import WandbLogger
 
 from models.causal.combined_model_scm import CombinedModelSCM
+from models.causal.combined_model_scm_cinema import CombinedModelSCMCinema
 from models.causal import ClinicalSCM
 from dataloader.distancesamples_loader import DistanceSamplesLoader_wConditions
 
@@ -178,9 +178,12 @@ def train_inr(args, specs):
         save_top_k=1, every_n_epochs=specs["log_freq"],
     )
     lr_monitor   = LearningRateMonitor(logging_interval="step")
-    wandb_logger = WandbLogger(project="SpatioTemporalHeart_SCM")
+    exp_name     = os.path.basename(os.path.normpath(args.exp_dir))
+    wandb_logger = WandbLogger(project="SpatioTemporalHeart_SCM",
+                               group=exp_name, job_type="train")
 
-    model = CombinedModelSCM(specs)
+    ModelClass = CombinedModelSCMCinema if args.cinema else CombinedModelSCM
+    model = ModelClass(specs)
 
     if args.resume is not None:
         ckpt   = f"{args.resume}.ckpt" if args.resume == "last" else f"epoch={args.resume}.ckpt"
@@ -235,6 +238,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--batch_size", "-b", default=4, type=int)
     parser.add_argument("--workers",    "-w", default=4, type=int)
+    parser.add_argument(
+        "--cinema", action="store_true",
+        help="Use Cinema-style SIREN decoder with per-layer FiLM latent modulation.",
+    )
 
     args  = parser.parse_args()
     specs = json.load(open(os.path.join(args.exp_dir, "specs.json")))

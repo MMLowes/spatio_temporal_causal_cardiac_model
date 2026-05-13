@@ -4,7 +4,7 @@
   "TrainSplit": "data/splits/train_small.json",
   "ValSplit":   "data/splits/val.json",
   "TestSplit":  "data/splits/test.json",
-  "data_path":  "/storage/DTU-CFA-2-v2/LALAAPV/samples/",
+  "data_path":  "/data/DTU-CFA-2-V2/LALAAPV/samples/",
   "split_dataset": "acronym",
   "split_class":   "LALAA",
 
@@ -13,12 +13,12 @@
 
   "seed": 42,
 
-  "scm_spec_path":   "configs/scm/cardiac_small.json",
+  "scm_spec_path":   "experiments/experiment_small/cardiac_small.json",
   "scm_weights_path": null,
 
   "scm_node_order": ["age", "female"],
 
-  "demography_csv":  "/storage/DTU-CFA-2-v2/LALAAPV/DTU-CFA2_V2_demography.csv",
+  "demography_csv":  "/data/DTU-CFA-2-V2/LALAAPV/DTU-CFA2_V2_demography.csv",
   "subject_id_col":  "pseudo_id",
   "column_mapping": {
     "smoking":  "smoker",

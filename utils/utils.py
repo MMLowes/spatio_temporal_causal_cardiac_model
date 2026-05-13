@@ -2,6 +2,8 @@ import skimage
 import numpy as np
 import SimpleITK as sitk
 import skimage.measure
+import vtk
+import torch
 import plyfile
 
 def save_sdf_samples_as_nifti(
@@ -85,3 +87,27 @@ def convert_sdf_samples_to_ply(
     ply_data = plyfile.PlyData([el_verts, el_faces])
     ply_data.write(ply_filename_out)
 
+# ---------------------------------------------------------------------------
+# Volume computation
+# ---------------------------------------------------------------------------
+
+def compute_volume_from_grid(sdf_grid: torch.Tensor, grid_extent: float,
+                   retrieval_res: int, ply_filename_out: str) -> float:
+    convert_sdf_samples_to_ply(
+        sdf_grid.cpu(), voxel_grid_origin=[-grid_extent] * 3, voxel_size=(2 * grid_extent) / (retrieval_res - 1), ply_filename_out=ply_filename_out
+    )
+    volume = compute_volume_from_mesh(ply_filename_out)
+    return volume
+
+def compute_volume_from_mesh(ply_filename: str) -> float:
+    reader = vtk.vtkPLYReader()
+    reader.SetFileName(ply_filename)
+    reader.Update()
+
+    polydata = reader.GetOutput()
+
+    mass = vtk.vtkMassProperties()
+    mass.SetInputData(polydata)
+    volume = mass.GetVolume()
+
+    return volume
