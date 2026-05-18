@@ -53,6 +53,7 @@ from pytorch_lightning.loggers import WandbLogger
 from dataloader.distancesamples_loader import DistanceSamplesLoader_wConditions
 from models.causal.combined_model_scm import CombinedModelSCM
 from models.causal.combined_model_scm_cinema import CombinedModelSCMCinema
+from models.causal.combined_model_mlp import CombinedModelMLP
 
 # Reuse all analysis helpers from the standard script
 from counterfactual_analysis import (
@@ -199,7 +200,7 @@ def optimize_full_cycle_latents(args, specs, ModelClass, test_split, test_files)
 
         dataloader = _make_full_cycle_dataloader(
             specs, pending_split,
-            batch_size=16, workers=8,
+            batch_size=16, workers=16,
         )
 
         exp_name     = os.path.basename(os.path.normpath(args.exp_dir))
@@ -275,7 +276,9 @@ def main():
                              "all: optimise then both analyses.")
     parser.add_argument("--intervention", "-i", default=None,
                         help="e.g. 'female=1' or 'age+=20'  (required for analysis tasks)")
-    parser.add_argument("--cinema", action="store_true")
+    parser.add_argument("--cinema",    action="store_true")
+    parser.add_argument("--baseline",  action="store_true",
+                        help="Use MLP baseline model (CombinedModelMLP) instead of SCM.")
     parser.add_argument("--full_epochs", type=int, default=None,
                         help="Optimisation epochs (default: 2 × specs test_epochs).")
     parser.add_argument("--retrieval_res", "-res", default=128, type=int)
@@ -297,7 +300,12 @@ def main():
     specs = json.load(open(os.path.join(args.exp_dir, "specs.json")))
     pl.seed_everything(specs.get("seed", 42))
 
-    ModelClass = CombinedModelSCMCinema if args.cinema else CombinedModelSCM
+    if args.baseline:
+        ModelClass = CombinedModelMLP
+    elif args.cinema:
+        ModelClass = CombinedModelSCMCinema
+    else:
+        ModelClass = CombinedModelSCM
 
     test_split = json.load(open(specs["TestSplit"]))
     key        = specs["split_dataset"]

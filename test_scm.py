@@ -76,6 +76,7 @@ from pytorch_lightning.loggers import WandbLogger
 
 from models.causal.combined_model_scm import CombinedModelSCM
 from models.causal.combined_model_scm_cinema import CombinedModelSCMCinema
+from models.causal.combined_model_mlp import CombinedModelMLP
 from dataloader.distancesamples_loader import DistanceSamplesLoader_wConditions
 from utils.utils import convert_sdf_samples_to_ply, save_sdf_samples_as_nifti
 
@@ -299,7 +300,12 @@ def test(args, specs, ds):
 
     time_steps = np.arange(ds["time_start"], ds["time_end"], ds["time_step"])
 
-    ModelClass = CombinedModelSCMCinema if args.cinema else CombinedModelSCM
+    if args.baseline:
+        ModelClass = CombinedModelMLP
+    elif args.cinema:
+        ModelClass = CombinedModelSCMCinema
+    else:
+        ModelClass = CombinedModelSCM
 
     # ── sequence_completion_training ─────────────────────────────────────────
     if args.task == "sequence_completion_train":
@@ -792,7 +798,7 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
-        "--intervention",
+        "--intervention", "-i",
         type=_parse_intervention,
         default=None,
         metavar="node=value[,node=value…]",
@@ -815,6 +821,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cinema", action="store_true",
         help="Load a CombinedModelSCMCinema checkpoint (SIREN + FiLM decoder).",
+    )
+    parser.add_argument(
+        "--baseline", action="store_true",
+        help="Load a CombinedModelMLP checkpoint (plain MLP condition encoder).",
     )
 
     args  = parser.parse_args()

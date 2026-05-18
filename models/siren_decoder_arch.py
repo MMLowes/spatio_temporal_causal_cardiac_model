@@ -65,11 +65,12 @@ class SirenFiLMDecoder(nn.Module):
         super().__init__()
         self.omega_0 = omega_0
         self.modulate_layers = set(modulate_layers)
-        self.dropout = dropout
-        self.dropout_prob = dropout_prob
+        # Dropout is incompatible with SIREN: zeroed activations feed into
+        # sin(ω₀ · 0) = 0 at downstream layers, collapsing the network.
+        self.dropout = None
+        self.dropout_prob = 0.0
         self.time_encoding = time_encoding
         self.coords_dim = 5 if time_encoding else 4
-        self.th = nn.Tanh()
 
         dims = list(dims)
         self.num_hidden = len(dims)  # number of hidden layers
@@ -83,15 +84,20 @@ class SirenFiLMDecoder(nn.Module):
 
         # Output layer: last hidden → 1 scalar
         self.output_layer = nn.Linear(dims[-1], 1)
+        # Small init keeps early predictions inside ±clamp_value so gradients
+        # flow through torch.clamp in the loss from step 1.
+        nn.init.normal_(self.output_layer.weight, 0.0, 1e-3)
+        nn.init.zeros_(self.output_layer.bias)
 
         # FiLM modulation networks — one per modulated layer
         for h in modulate_layers:
             mod = nn.Linear(latent_size, 2 * dims[h])
-            # Init so α ≈ 1, β ≈ 0 at the start of training
-            nn.init.zeros_(mod.weight)
-            bias = torch.zeros(2 * dims[h])
-            bias[:dims[h]] = 1.0   # α bias → 1
-            mod.bias = nn.Parameter(bias)
+            # Small non-zero weight so gradient flows to latent from step 1.
+            # Bias: α → 1, β → 0 so the network starts as a plain SIREN.
+            nn.init.normal_(mod.weight, 0.0, 1e-3)
+            # α bias = 0: 1 + tanh(0) = 1  →  identity-SIREN at init
+            # β bias = 0: no shift at init
+            mod.bias = nn.Parameter(torch.zeros(2 * dims[h]))
             setattr(self, f"modulation_{h}", mod)
 
     def forward(self, concat_input: torch.Tensor) -> torch.Tensor:
@@ -108,7 +114,11 @@ class SirenFiLMDecoder(nn.Module):
             if h in self.modulate_layers:
                 mod = getattr(self, f"modulation_{h}")
                 film = mod(latent)                               # (B, 2*hidden_dim)
-                alpha, beta = film.chunk(2, dim=-1)              # each (B, hidden_dim)
+                alpha_raw, beta = film.chunk(2, dim=-1)
+                # Constrain α to (0, 2) so effective frequency ω₀·α stays
+                # bounded regardless of condition-latent magnitude.
+                # 1 + tanh(0) = 1 at init, matching the identity-SIREN start.
+                alpha = 1.0 + torch.tanh(alpha_raw)
                 pre = lin.linear(x)                              # raw pre-activation
                 x = torch.sin(self.omega_0 * alpha * pre + beta)
             else:
@@ -117,4 +127,4 @@ class SirenFiLMDecoder(nn.Module):
             if self.dropout is not None and h in self.dropout:
                 x = F.dropout(x, p=self.dropout_prob, training=self.training)
 
-        return self.th(self.output_layer(x))
+        return self.output_layer(x)

@@ -41,7 +41,7 @@ import torch
 import torch.nn as nn
 import pytorch_lightning as pl
 
-from models.decoder_arch import SdfDecoder
+from models.decoder_arch import SdfDecoder, SdfDecoderHarmonic
 from models.causal.clinical_scm import ClinicalSCM
 
 
@@ -202,7 +202,9 @@ class CombinedModelSCM(pl.LightningModule):
 
         embedding_size = n_subjects if n_subjects is not None else ls["num_examples"]
 
-        self.sdf_model = SdfDecoder(
+        num_harmonics = lms.get("num_harmonics", 0)
+        DecoderClass  = SdfDecoderHarmonic if num_harmonics > 0 else SdfDecoder
+        self.sdf_model = DecoderClass(
             latent_size=self.latent_size,
             dims=lms["dims"],
             dropout=lms["dropout"],
@@ -210,6 +212,7 @@ class CombinedModelSCM(pl.LightningModule):
             norm_layers=lms["norm_layers"],
             latent_in=lms["latent_in"],
             time_encoding=specs["data_specs"].get("time_encoding", False),
+            **({"num_harmonics": num_harmonics} if num_harmonics > 0 else {}),
         )
 
         self.lat_vecs = nn.Embedding(embedding_size, self.shape_latent_size, max_norm=None)

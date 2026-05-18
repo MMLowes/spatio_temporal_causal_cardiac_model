@@ -43,6 +43,7 @@ from pytorch_lightning.loggers import WandbLogger
 
 from models.causal.combined_model_scm import CombinedModelSCM
 from models.causal.combined_model_scm_cinema import CombinedModelSCMCinema
+from models.causal.combined_model_mlp import CombinedModelMLP
 from models.causal import ClinicalSCM
 from dataloader.distancesamples_loader import DistanceSamplesLoader_wConditions
 
@@ -182,7 +183,12 @@ def train_inr(args, specs):
     wandb_logger = WandbLogger(project="SpatioTemporalHeart_SCM",
                                group=exp_name, job_type="train")
 
-    ModelClass = CombinedModelSCMCinema if args.cinema else CombinedModelSCM
+    if args.baseline:
+        ModelClass = CombinedModelMLP
+    elif args.cinema:
+        ModelClass = CombinedModelSCMCinema
+    else:
+        ModelClass = CombinedModelSCM
     model = ModelClass(specs)
 
     if args.resume is not None:
@@ -241,6 +247,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cinema", action="store_true",
         help="Use Cinema-style SIREN decoder with per-layer FiLM latent modulation.",
+    )
+    parser.add_argument(
+        "--baseline", action="store_true",
+        help="Use plain MLP condition encoder (no SCM). For experiment_baseline/.",
     )
 
     args  = parser.parse_args()

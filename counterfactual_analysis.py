@@ -36,6 +36,7 @@ import torch
 
 from models.causal.combined_model_scm import CombinedModelSCM
 from models.causal.combined_model_scm_cinema import CombinedModelSCMCinema
+from models.causal.combined_model_mlp import CombinedModelMLP
 from utils.utils import convert_sdf_samples_to_ply
 
 
@@ -288,14 +289,43 @@ def _volumes_for_subject(model, shape_code: torch.Tensor,
 # Patient grouping
 # ---------------------------------------------------------------------------
 
+def _resolve_direction(interv_spec: dict, test_files: list,
+                       demography: dict, node_order: list) -> None:
+    """
+    Set interv_spec["direction"] in-place for absolute interventions.
+
+    Binary variable (e.g. female=1): direction = "exact" — factual group is
+    subjects whose value exactly equals the target.
+
+    Continuous variable (e.g. bmi=35): no subject has the exact value, so we
+    split on a threshold.  If target > median → "above" (factual = cond ≥ target);
+    if target < median → "below" (factual = cond ≤ target).
+    """
+    if interv_spec["mode"] != "absolute" or "direction" in interv_spec:
+        return
+    node  = interv_spec["node"]
+    value = interv_spec["value"]
+    idx   = node_order.index(node)
+    vals  = [float(demography[sid][idx]) for sid in test_files]
+    if any(abs(v - value) < 1e-6 for v in vals):
+        interv_spec["direction"] = "exact"
+    else:
+        interv_spec["direction"] = "above" if value > np.median(vals) else "below"
+
+
 def build_groups(test_files: list, demography: dict, interv_spec: dict,
                  node_order: list) -> tuple:
     """
     Returns (factual_ids, cf_ids).
 
-    Absolute intervention (e.g. female=1):
+    Absolute intervention — binary (e.g. female=1):
       factual_ids = subjects where condition[node] == value  (already there)
       cf_ids      = subjects where condition[node] != value  (need intervention)
+
+    Absolute intervention — continuous (e.g. bmi=35):
+      direction="above": factual = cond ≥ value, cf = cond < value
+      direction="below": factual = cond ≤ value, cf = cond > value
+      Call _resolve_direction() before this function to set the direction.
 
     Relative intervention (e.g. age+=20):
       factual_ids = all subjects  (factual baseline for every patient)
@@ -304,17 +334,20 @@ def build_groups(test_files: list, demography: dict, interv_spec: dict,
     if interv_spec["mode"] == "relative":
         return list(test_files), list(test_files)
 
-    node  = interv_spec["node"]
-    value = interv_spec["value"]
-    idx   = node_order.index(node)
+    node      = interv_spec["node"]
+    value     = interv_spec["value"]
+    idx       = node_order.index(node)
+    direction = interv_spec.get("direction", "exact")
 
     factual_ids, cf_ids = [], []
     for sid in test_files:
         cond_val = float(demography[sid][idx])
-        if abs(cond_val - value) < 1e-6:
-            factual_ids.append(sid)
-        else:
-            cf_ids.append(sid)
+        if direction == "above":
+            (factual_ids if cond_val >= value else cf_ids).append(sid)
+        elif direction == "below":
+            (factual_ids if cond_val <= value else cf_ids).append(sid)
+        else:  # exact (binary)
+            (factual_ids if abs(cond_val - value) < 1e-6 else cf_ids).append(sid)
 
     return factual_ids, cf_ids
 
@@ -349,6 +382,7 @@ def _print_timeseries_summary(groups: dict, timesteps: list):
 
 def task_volume_distribution(args, specs, model, shape_codes, test_files, demography,
                               interv_spec, node_order, out_dir):
+    _resolve_direction(interv_spec, test_files, demography, node_order)
     factual_ids, cf_ids = build_groups(test_files, demography, interv_spec, node_order)
     is_absolute = interv_spec["mode"] == "absolute"
     B           = args.vol_batch_size
@@ -470,6 +504,7 @@ def task_volume_timeseries(args, specs, model, shape_codes, test_files, demograp
                             interv_spec, node_order, out_dir):
     ds          = specs["data_specs"]
     timesteps   = list(range(ds["time_start"], ds["time_end"], ds["time_step"]))
+    _resolve_direction(interv_spec, test_files, demography, node_order)
     factual_ids, cf_ids = build_groups(test_files, demography, interv_spec, node_order)
     is_absolute = interv_spec["mode"] == "absolute"
     B           = args.vol_batch_size
@@ -623,7 +658,10 @@ def task_volume_timeseries(args, specs, model, shape_codes, test_files, demograp
 def _factual_label(interv_spec: dict, node_order: list) -> str:
     node = interv_spec["node"]
     if interv_spec["mode"] == "absolute":
-        return f"{node}={interv_spec['value']:.4g} (true)"
+        v   = interv_spec["value"]
+        sym = {"above": f"≥{v:.4g}", "below": f"≤{v:.4g}"}.get(
+              interv_spec.get("direction", "exact"), f"={v:.4g}")
+        return f"{node}{sym} (true)"
     return "factual"
 
 
@@ -631,15 +669,20 @@ def _cf_baseline_label(interv_spec: dict) -> str:
     """Label for the CF group reconstructed factually (no intervention)."""
     node = interv_spec["node"]
     if interv_spec["mode"] == "absolute":
-        return f"{node}≠{interv_spec['value']:.4g} (true)"
+        v   = interv_spec["value"]
+        sym = {"above": f"<{v:.4g}", "below": f">{v:.4g}"}.get(
+              interv_spec.get("direction", "exact"), f"≠{v:.4g}")
+        return f"{node}{sym} (true)"
     return "factual"
 
 
 def _cf_label(interv_spec: dict, node_order: list) -> str:
     node = interv_spec["node"]
     if interv_spec["mode"] == "absolute":
-        other = f"≠{interv_spec['value']:.4g}"
-        return f"{node}{other} → do({node}={interv_spec['value']:.4g})"
+        v      = interv_spec["value"]
+        cf_sym = {"above": f"<{v:.4g}", "below": f">{v:.4g}"}.get(
+                 interv_spec.get("direction", "exact"), f"≠{v:.4g}")
+        return f"{node}{cf_sym} → do({node}={v:.4g})"
     return f"do({node}+={interv_spec['delta']:.4g})"
 
 
@@ -658,6 +701,8 @@ def main():
                         help="e.g. 'female=1' or 'age+=20'")
     parser.add_argument("--cinema", action="store_true",
                         help="Load a CombinedModelSCMCinema checkpoint.")
+    parser.add_argument("--baseline", action="store_true",
+                        help="Load a CombinedModelMLP checkpoint (plain MLP condition encoder).")
     parser.add_argument("--retrieval_res", "-res", default=128, type=int,
                         help="Voxel grid resolution for volume computation (default 128).")
     parser.add_argument("--vol_batch_size", "-vb", default=16, type=int,
@@ -679,7 +724,12 @@ def main():
     if interv_spec["mode"] == "absolute" and interv_spec["node"] not in node_order:
         raise ValueError(f"Node '{interv_spec['node']}' not in scm_node_order: {node_order}")
 
-    ModelClass = CombinedModelSCMCinema if args.cinema else CombinedModelSCM
+    if args.baseline:
+        ModelClass = CombinedModelMLP
+    elif args.cinema:
+        ModelClass = CombinedModelSCMCinema
+    else:
+        ModelClass = CombinedModelSCM
 
     test_split = json.load(open(specs["TestSplit"]))
     key        = specs["split_dataset"]
