@@ -67,13 +67,15 @@ def _load_scm_train_df(specs, csv_path_override=None) -> pd.DataFrame:
             "No CSV path. Either pass --cohort_csv or set 'demography_csv' in specs.json."
         )
 
-    # Resolve the training subject IDs from the split file.
-    split = json.load(open(specs["TrainSplit"]))
-    train_ids = set(split[specs["split_dataset"]][specs["split_class"]])
+    # Exclude test and val subjects so the full demography CSV (which may contain
+    # more subjects than the INR train split) can be used for SCM fitting.
+    test_ids = set(json.load(open(specs["TestSplit"]))[specs["split_dataset"]][specs["split_class"]])
+    val_ids  = set(json.load(open(specs["ValSplit"]))[specs["split_dataset"]][specs["split_class"]])
+    remove_ids = test_ids | val_ids
 
     df = pd.read_csv(csv_path)
     subject_id_col = specs.get("subject_id_col", "ID")
-    df = df[df[subject_id_col].astype(str).isin(train_ids)].reset_index(drop=True)
+    df = df[~df[subject_id_col].astype(str).isin(remove_ids)].reset_index(drop=True)
 
     # Rename CSV columns to SCM node names so validate_observations passes.
     node_order   = specs["scm_node_order"]

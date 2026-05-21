@@ -9,6 +9,10 @@ dist/
 build/
 .eggs/
 
+# claude code prompts
+prompts/
+*.sh
+
 # Virtual environments
 .venv/
 venv/

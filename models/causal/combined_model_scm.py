@@ -2,32 +2,31 @@
 CombinedModelSCM — INR auto-decoder with a jointly-trained ClinicalSCM encoder.
 
 Demographic encoding pipeline:
-  raw_conditions  →  SCM.abduct()  →  ε per node  →  projection MLP  →  condition_latent
+  raw_conditions  →  standardize(c)  →  projection MLP  →  condition_latent
 
-All edges from the SCM to the condition latent are trained jointly with the INR:
-  • Projection MLP parameters  — at sdf_lr
-  • SCM mechanism parameters   — at scm_lr (slower; default 0.1 × sdf_lr)
+The projector maps standardized clinical values c directly (z-scored continuous
+nodes, binary nodes passed through as 0/1).  The SCM is used only for:
+  1. Counterfactual value propagation via scm.counterfactual().
+  2. Optional tabular MLE auxiliary loss (scm_mle_weight > 0, freeze_scm=false).
+
+Image-loss gradients never reach the SCM (no abduction in the conditioning path).
+Recommended: freeze_scm=true with a pretrained SCM so the standardisation buffers
+are populated from real data distributions.
 
 The training objective is:
   L = L_SDF  +  λ_reg · L_reg  +  λ_mle · L_SCM_MLE
 
-L_SCM_MLE is the negative tabular log-likelihood under the SCM factorization.
-It prevents the SCM from degenerating into a pure shape-encoder by keeping its
-causal calibration on the clinical variables.  Set scm_mle_weight=0 to disable.
-
-Set freeze_scm=true in specs to keep a pretrained SCM fully fixed (useful when
-you want to study only the projection layer or when SCM pre-training is trusted).
+Set scm_mle_weight=0 (or freeze_scm=true) to disable the MLE term.
 
 Workflow:
-  # Optional: pretrain the SCM on tabular data for better initialisation
-  python train_scm.py --exp_dir experiments/experiment_scm/ \\
-                      --task fit_scm --cohort_csv data/cohort.csv
+  # Pretrain SCM then immediately start joint training (recommended):
+  python train_scm.py --exp_dir experiments/experiment_c_proj/ --pretrain_scm --batch_size 4
 
-  # Joint training (required):
-  python train_scm.py --exp_dir experiments/experiment_scm/ --batch_size 4
+  # Resume joint training:
+  python train_scm.py --exp_dir experiments/experiment_c_proj/ --resume last
 
   # Inference / counterfactual generation:
-  python test_scm.py  --exp_dir experiments/experiment_scm/ --resume last \\
+  python test_scm.py  --exp_dir experiments/experiment_c_proj/ --resume last \\
                       --task sequence_counterfactual
 """
 
@@ -52,17 +51,14 @@ from models.causal.clinical_scm import ClinicalSCM
 class SCMConditionEncoder(nn.Module):
     """
     Maps raw clinical observations to a condition latent via:
-      1. ClinicalSCM.abduct() → exogenous noise ε per trained node.
-      2. Projection MLP       → condition_latent_size-dim embedding.
+      1. Standardize c: z-score continuous nodes via SCM buffers; binary nodes pass through.
+      2. Projection MLP → condition_latent_size-dim embedding.
 
-    The ε vector is the causal representation: each component independently
-    captures where a patient sits in the marginal of that clinical variable
-    given its parents.  This structure enables counterfactual conditioning
-    via SCM.counterfactual() without touching the shape latent.
+    The SCM is used only for counterfactual value propagation (scm.counterfactual).
+    Image-loss gradients never reach the SCM — no abduction in the forward path.
 
-    Gradients from the SDF reconstruction loss flow all the way back through
-    the projection MLP and through the SCM's abduction path (normalizing flow
-    inverses and binary MLP outputs).
+    Requires the SCM to have been fitted (standardisation buffers populated) before
+    the combined model is trained. Use --pretrain_scm or set scm_weights_path in specs.
 
     Public API is in natural units (years, mmHg, 0/1).
     """
@@ -77,29 +73,36 @@ class SCMConditionEncoder(nn.Module):
         super().__init__()
         self.scm = scm
         self.scm_node_order = scm_node_order
-        n_nodes = len(scm.spec.trained_nodes)
+        self._is_continuous = [
+            scm.spec.nodes[n].type == "continuous" for n in scm_node_order
+        ]
+        n_raw = len(scm_node_order)
 
         if projection_hidden:
             self.projector = nn.Sequential(
-                nn.Linear(n_nodes, projection_hidden),
+                nn.Linear(n_raw, projection_hidden),
                 nn.SiLU(),
                 nn.Linear(projection_hidden, condition_latent_size),
             )
         else:
-            self.projector = nn.Linear(n_nodes, condition_latent_size)
+            self.projector = nn.Linear(n_raw, condition_latent_size)
 
-    def _abduct_eps(self, conditions: torch.Tensor) -> torch.Tensor:
-        """(B, n_raw) raw conditions → (B, n_nodes) ε in SCM topo order."""
+    def _standardize(self, conditions: torch.Tensor) -> torch.Tensor:
+        """(B, n_raw) → (B, n_raw): z-score continuous nodes, pass binary through."""
         conditions = conditions.float()
         if conditions.dim() == 1:
             conditions = conditions.unsqueeze(0)
-        obs_dict = {node: conditions[:, i] for i, node in enumerate(self.scm_node_order)}
-        eps_dict = self.scm.abduct(obs_dict)
-        return torch.stack([eps_dict[n] for n in self.scm.spec.trained_nodes], dim=1)
+        cols = []
+        for i, node in enumerate(self.scm_node_order):
+            v = conditions[:, i]
+            if self._is_continuous[i]:
+                v = self.scm._standardize(node, v)
+            cols.append(v.unsqueeze(-1))
+        return torch.cat(cols, dim=-1)
 
     def forward(self, conditions: torch.Tensor) -> torch.Tensor:
         """(B, n_raw) or (n_raw,) → (B, condition_latent_size)."""
-        return self.projector(self._abduct_eps(conditions))
+        return self.projector(self._standardize(conditions))
 
     def scm_log_prob(self, conditions: torch.Tensor) -> torch.Tensor:
         """(B, n_raw) → (B,) joint log p under the SCM factorization.
@@ -119,13 +122,14 @@ class SCMConditionEncoder(nn.Module):
         """
         Encode the counterfactual condition latent under a do-intervention.
 
-        Three-step procedure:
-          1. Abduct ε from observed conditions.
-          2. SCM.counterfactual() → counterfactual natural-unit values.
-          3. Re-abduct ε from the CF values → project → condition latent.
+        Two-step procedure:
+          1. SCM.counterfactual() → CF natural-unit values (abduction + intervention
+             + forward propagation happen inside the SCM; descendant changes cascade).
+          2. Standardize c_cf → project → condition latent.
 
-        Step 3 gives the ε encoding of 'what kind of patient this subject would be'
-        under the intervention — the correct input for the SDF decoder.
+        No re-abduction: the projector sees the full c_cf vector including all
+        propagated descendant changes, so cascade interventions (e.g. do(bmi) →
+        changed hr, sbp) are fully visible to the condition latent.
 
         conditions:   (B, n_raw) raw observed values in natural units.
         intervention: {node_name: scalar or (B,) tensor}
@@ -143,9 +147,8 @@ class SCMConditionEncoder(nn.Module):
             for k, v in intervention.items()
         }
         cf_obs = self.scm.counterfactual(obs_dict, interv_t)
-        eps_dict = self.scm.abduct(cf_obs)
-        eps_vec = torch.stack([eps_dict[n] for n in self.scm.spec.trained_nodes], dim=1)
-        return self.projector(eps_vec)
+        c_cf = torch.stack([cf_obs[n] for n in self.scm_node_order], dim=1)
+        return self.forward(c_cf)
 
 
 # ---------------------------------------------------------------------------
@@ -157,9 +160,10 @@ class CombinedModelSCM(pl.LightningModule):
     INR auto-decoder with a jointly-trained ClinicalSCM demographic encoder.
 
     Differences from CombinedModel:
-    • condition_model (fixed MLP) → SCMConditionEncoder (SCM abduction + projection).
-    • SCM and projection MLP are trained jointly with the INR by default.
-    • An auxiliary tabular MLE loss (scm_mle_weight) keeps the SCM causally calibrated.
+    • condition_model (fixed MLP) → SCMConditionEncoder (standardized c + projection MLP).
+    • SCM is used only for CF value propagation; image gradients never reach it.
+    • Optional auxiliary tabular MLE loss (scm_mle_weight) — recommended to disable
+      (set 0) when freeze_scm=true, since pretrained SCM weights are trusted.
     • Counterfactual generation via condition_encoder.counterfactual_encode().
 
     Required specs keys:
