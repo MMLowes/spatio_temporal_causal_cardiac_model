@@ -2,9 +2,21 @@
 
 A 4D implicit neural representation of the left-atrial complex (LA + LAA + PVs) coupled with a **structural causal model (SCM)** over a six-variable clinical DAG (age, sex, smoking, BMI, heart rate, systolic blood pressure). Counterfactual interventions on demographics propagate through clinically meaningful mediators and produce **causally grounded counterfactual cardiac anatomy** at any spatial location and any phase of the cardiac cycle.
 
-> *"How would this patient's heart look if their BMI were 35?"* — the model answers with a continuous SDF that can be marched into a mesh at any timepoint.
+> *"How would this patient's heart look if their age were 80 instead of 40?"* — the model answers with a continuous SDF that can be marched into a mesh at any timepoint.
+
+![Method overview: (a) clinical DAG; (b) SCM-conditioned 4D implicit neural representation.](assets/dag_minus_diabetes_v2.png)
+
+*(a) The 6-node clinical DAG (`cardiac_scm_v2.json`). (b) The c-projector pipeline: clinical variables **c** are projected to a condition latent **z_c** through the SCM-aware encoder `g_φ`; a patient-specific shape latent **z_r** is concatenated with **z_c** and a spatio-temporal query **x**, and the SDF decoder `f_θ` predicts the distance `d̂(x)`.*
 
 The SCM extension is implemented as the **c-projector**: clinical values from the SCM are standardised and projected to the INR's condition latent through a small MLP. Image gradients never reach the SCM, which is pretrained on the demographic table and frozen during INR training. Counterfactual generation propagates `do()` interventions through the DAG and re-projects to the condition latent.
+
+## Counterfactual age sweep — example
+
+`do(age ∈ {40, 50, 60, 70, 80})` applied to a single test patient, factual male in the centre. The LA-complex volume grows monotonically with intervened age, matching the observational dose-response in the cohort.
+
+<video src="assets/Supplementary_Video_1.mp4" controls width="800" muted loop></video>
+
+> If your viewer does not render the embedded video, download [`assets/Supplementary_Video_1.mp4`](assets/Supplementary_Video_1.mp4) directly.
 
 ## Four-step workflow
 
