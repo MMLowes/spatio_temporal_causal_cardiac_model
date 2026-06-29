@@ -13,9 +13,12 @@ Outputs (in `<exp_dir>/counterfactual_analysis_full/roundtrip_female_male/`):
     volume_distribution_roundtrip.json   # t=0  for obs / CF1 / CF2
     volume_timeseries_roundtrip.json     # 20 timepoints
     delta_vol_obs_cf2.json               # per-patient Δvol = CF2 − obs (ml)
+    roundtrip_latents.npz                # zr / zr2 / cond latents (cache)
+    surface_distances.csv                # per-subject Hausdorff / Chamfer (mm)
+    surface_distances_summary.json       # mean / median / std / IQR per metric
 
 Usage:
-    python roundtrip_cf.py --exp_dir experiments/experiment_full_dag --task all
+    python roundtrip_cf.py --exp_dir experiments/experiment_final    --task all
     python roundtrip_cf.py --exp_dir experiments/experiment_baseline --task all --baseline
 """
 from __future__ import annotations
@@ -27,7 +30,11 @@ import sys
 from typing import Dict, List, Tuple
 
 import numpy as np
+import pandas as pd
+import skimage.measure as sk
 import torch
+from scipy.spatial import cKDTree
+from scipy.spatial.distance import directed_hausdorff
 
 # Reuse helpers from counterfactual_analysis.py
 from counterfactual_analysis import (
@@ -192,6 +199,113 @@ def _print_summary(label: str, vols):
           f"mean={arr.mean():>6.2f} ml   std={arr.std(ddof=1):>5.2f}   median={np.median(arr):>6.2f}")
 
 
+# ─── surface-distance helpers (Hausdorff / Chamfer) ─────────────────────────
+def _surface_from_sdf(grid: np.ndarray, extent: float):
+    """Marching cubes at SDF=0.  Returns Nx3 vertex array (no faces) in
+    normalised units centred at zero, or None if the surface is empty."""
+    if grid.min() >= 0 or grid.max() <= 0:
+        return None
+    res = grid.shape[0]
+    voxel_size = (2 * extent) / (res - 1)
+    verts, _, _, _ = sk.marching_cubes(grid.astype(np.float32), level=0.0,
+                                       spacing=[voxel_size] * 3)
+    return verts - extent
+
+
+def _surface_metrics_mm(A: np.ndarray, B: np.ndarray, mm_per_unit: float):
+    """Symmetric surface distances between point clouds A and B, in mm.
+
+    Reports Hausdorff (max NN), 95th-percentile Hausdorff, mean/RMS bidirectional
+    NN distance (= Chamfer-L1), and Chamfer-L2 (mean squared NN distance)."""
+    if A is None or B is None or len(A) == 0 or len(B) == 0:
+        return None
+    h_ab = directed_hausdorff(A, B)[0]
+    h_ba = directed_hausdorff(B, A)[0]
+    hausdorff = max(h_ab, h_ba) * mm_per_unit
+
+    tA, tB = cKDTree(A), cKDTree(B)
+    d_ab, _ = tB.query(A, k=1)
+    d_ba, _ = tA.query(B, k=1)
+    d_ab_mm = d_ab * mm_per_unit
+    d_ba_mm = d_ba * mm_per_unit
+    all_d = np.concatenate([d_ab_mm, d_ba_mm])
+
+    h95 = max(float(np.percentile(d_ab_mm, 95)),
+              float(np.percentile(d_ba_mm, 95)))
+    chamfer_l2 = 0.5 * (float((d_ab_mm ** 2).mean()) + float((d_ba_mm ** 2).mean()))
+
+    return dict(hausdorff_mm=float(hausdorff),
+                hausdorff95_mm=h95,
+                mean_mm=float(all_d.mean()),
+                rms_mm=float(np.sqrt((all_d ** 2).mean())),
+                chamfer_l2_mm2=chamfer_l2,
+                chamfer_l2_sqrt_mm=float(np.sqrt(chamfer_l2)))
+
+
+def _sdf_grids_at_t0(model, full_codes, retrieval_res, batch=8):
+    """Decode SDF grid per subject at t=0.  Returns list of (res, res, res) np arrays."""
+    grids = []
+    for start in range(0, len(full_codes), batch):
+        g_list = _sdf_grid_batch(model, full_codes[start:start + batch],
+                                  retrieval_res, t=0)
+        grids.extend([t.numpy() for t in g_list])
+    return grids
+
+
+def _surface_distance_report(model, full_fac, full_cf2, male_ids,
+                             retrieval_res, decode_batch, grid_extent, out_dir):
+    """Decode SDF for factual + CF2 at t=0, run marching cubes, and compute
+    surface-distance metrics per subject.  Writes CSV + summary JSON."""
+    cfg = json.load(open("data/data_config.json"))
+    mm_per_unit = 1.0 / (cfg["global_scale"] * cfg.get("scale_margin", 1.0))
+
+    print("\nDecoding SDF grids at t=0 for surface-distance metrics …")
+    g_fac = _sdf_grids_at_t0(model, full_fac, retrieval_res, decode_batch)
+    g_cf2 = _sdf_grids_at_t0(model, full_cf2, retrieval_res, decode_batch)
+
+    print("Marching cubes + surface metrics per subject …")
+    metric_keys = ["hausdorff_mm", "hausdorff95_mm", "mean_mm", "rms_mm",
+                   "chamfer_l2_mm2", "chamfer_l2_sqrt_mm"]
+    rows = []
+    for i, sid in enumerate(male_ids):
+        A = _surface_from_sdf(g_fac[i], grid_extent)
+        B = _surface_from_sdf(g_cf2[i], grid_extent)
+        m = _surface_metrics_mm(A, B, mm_per_unit)
+        rows.append(dict(sid=sid, **(m if m else {k: np.nan for k in metric_keys})))
+        if (i + 1) % 10 == 0:
+            done = rows[-10:]
+            print(f"  {i+1}/{len(male_ids)}  "
+                  f"Hausdorff(last10) median = "
+                  f"{np.nanmedian([r['hausdorff_mm']  for r in done]):.2f} mm   "
+                  f"H95 = {np.nanmedian([r['hausdorff95_mm'] for r in done]):.2f} mm")
+
+    df = pd.DataFrame(rows)
+
+    def _stats(col):
+        return {"mean":   float(df[col].mean()),
+                "median": float(df[col].median()),
+                "std":    float(df[col].std(ddof=1)),
+                "iqr":    [float(df[col].quantile(0.25)),
+                           float(df[col].quantile(0.75))]}
+
+    summary = {
+        "n_subjects":         len(df),
+        "hausdorff_mm":       _stats("hausdorff_mm"),
+        "hausdorff95_mm":     _stats("hausdorff95_mm"),
+        "mean_surf_mm":       _stats("mean_mm"),
+        "rms_surf_mm":        _stats("rms_mm"),
+        "chamfer_l2_mm2":     _stats("chamfer_l2_mm2"),
+        "chamfer_l2_sqrt_mm": _stats("chamfer_l2_sqrt_mm"),
+    }
+
+    df.to_csv(os.path.join(out_dir, "surface_distances.csv"), index=False)
+    with open(os.path.join(out_dir, "surface_distances_summary.json"), "w") as fh:
+        json.dump(summary, fh, indent=2)
+    print("\n== surface-distance summary ==")
+    print(json.dumps(summary, indent=2))
+    print(f"saved {out_dir}/surface_distances{{.csv,_summary.json}}")
+
+
 # ─── main ───────────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
@@ -199,7 +313,8 @@ def main():
     parser.add_argument("--exp_dir", "-e", required=True)
     parser.add_argument("--resume",  "-r", default="last")
     parser.add_argument("--baseline", action="store_true")
-    parser.add_argument("--task", choices=["volume_distribution", "volume_timeseries", "all"], default="all")
+    parser.add_argument("--task", choices=["volume_distribution", "volume_timeseries",
+                                            "hausdorff", "all"], default="all")
     parser.add_argument("--retrieval_res",   "-res", default=128, type=int)
     parser.add_argument("--vol_batch_size",  "-vb",  default=16, type=int)
     parser.add_argument("--opt_batch_size",  default=16, type=int,
@@ -208,6 +323,8 @@ def main():
     parser.add_argument("--opt_lr",          default=5e-3, type=float)
     parser.add_argument("--opt_samples",     default=2000, type=int,
                         help="Random query points per timestep per epoch.")
+    parser.add_argument("--decode_batch_size", default=8, type=int,
+                        help="Subjects per SDF-grid decode batch for Hausdorff.")
     args = parser.parse_args()
 
     torch.set_float32_matmul_precision("high")
@@ -385,6 +502,16 @@ def main():
         }
         with open(os.path.join(out_dir, "volume_timeseries_roundtrip.json"), "w") as fh:
             json.dump(result, fh, indent=2)
+
+    # ── Surface distances (Hausdorff / Chamfer) at t=0 ─────────────────────
+    if args.task in ("hausdorff", "all"):
+        _surface_distance_report(
+            model, full_fac, full_cf2, male_ids,
+            retrieval_res=args.retrieval_res,
+            decode_batch=args.decode_batch_size,
+            grid_extent=grid_extent,
+            out_dir=out_dir,
+        )
 
 
 if __name__ == "__main__":

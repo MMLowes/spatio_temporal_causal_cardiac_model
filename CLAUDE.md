@@ -45,11 +45,9 @@ for INT in female=1 age=40 age=50 age=60 age=70 age=80; do
     python counterfactual_analysis_full_cycle.py --exp_dir experiments/experiment_baseline/ --resume last --task all --intervention $INT
 done
 
-# Optional cycle-consistency (male → female → male)
-python roundtrip_cf.py        --exp_dir experiments/experiment_final/    --task all
-python roundtrip_cf.py        --exp_dir experiments/experiment_baseline/ --task all --baseline
-python roundtrip_hausdorff.py --exp_dir experiments/experiment_final/
-python roundtrip_hausdorff.py --exp_dir experiments/experiment_baseline/ --baseline
+# Optional cycle-consistency (male → female → male) — volumes + surface metrics
+python roundtrip_cf.py --exp_dir experiments/experiment_final/    --task all
+python roundtrip_cf.py --exp_dir experiments/experiment_baseline/ --task all --baseline
 ```
 
 ### 4. Paper figures + tables
@@ -256,11 +254,8 @@ Round-trip cycle-consistency test: obs (male) → CF₁ = do(female=1) → re-fi
 
 - For the SCM, CF₂ ≠ obs because re-abduction yields different mediator (BMI / HR / SBP) values than the original male.
 - For the baseline (MLP), `do(female=0) ∘ do(female=1)` is column-overwrite identity → CF₂ = decode(factual_cond, zr₂), and the only error is from the zr₂ refit. This makes the baseline a **trivial round-trip floor**, not a comparator.
-- Caches `roundtrip_latents.npz` so downstream shape analyses skip the expensive zr₂ refit.
-
-### `roundtrip_hausdorff.py`
-
-Surface-distance metrics for the round-trip. If `roundtrip_latents.npz` exists it loads the cached zr₂ + cond latents; otherwise it runs the optimisation in-process. Reports per-subject **Hausdorff**, **H95** (95th-percentile NN dist), **Chamfer-L1** (mean bidirectional NN dist), **Chamfer-L2** (mean squared NN dist), and the RMS variant — all in mm via `ALIGN_SCALE`.
+- Produces volume Δ JSONs (`delta_vol_obs_cf2.json`, `volume_distribution_roundtrip.json`, `volume_timeseries_roundtrip.json`) and — with `--task all` or `--task hausdorff` — per-subject surface-distance metrics (`surface_distances.csv`, `surface_distances_summary.json`) reporting **Hausdorff**, **H95** (95th-percentile NN), **Chamfer-L1** (mean bidirectional NN), **Chamfer-L2** (mean squared NN), and RMS — all in mm via `ALIGN_SCALE`.
+- Caches `roundtrip_latents.npz` (zr / zr₂ / cond latents) for downstream shape analyses.
 
 ---
 
