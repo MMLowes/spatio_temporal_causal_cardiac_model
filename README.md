@@ -1,4 +1,4 @@
-# Causally grounded counterfactual cardiac anatomy
+# Causal Spatio-Temporal Neural Distance Fields for Counterfactual Cardiac Anatomy
 
 A 4D implicit neural representation of the left-atrial complex (LA + LAA + PVs) coupled with a **structural causal model (SCM)** over a six-variable clinical DAG (age, sex, smoking, BMI, heart rate, systolic blood pressure). Counterfactual interventions on demographics propagate through clinically meaningful mediators and produce **causally grounded counterfactual cardiac anatomy** at any spatial location and any phase of the cardiac cycle.
 
