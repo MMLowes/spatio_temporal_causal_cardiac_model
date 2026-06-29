@@ -12,7 +12,7 @@ During counterfactual generation $\mathbf{z}_r$ is optimized from the observed s
 
 ## Counterfactual age sweep — example
 
-`do(age ∈ {40, 50, 60, 70, 80})` applied to a single test patient (age=83). 
+Applying $\mathrm{do}(\mathrm{age}{=}\alpha)$, where $\alpha \in \{40,50,60,70,80\}$ applied to a single test patient (age=83). 
 
 <img src="assets/Supplementary_Video_1.gif" controls width="800" muted loop></video>
 
