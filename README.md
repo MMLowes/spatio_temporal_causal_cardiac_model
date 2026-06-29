@@ -18,55 +18,37 @@ During counterfactual generation $\mathbf{z}_r$ is optimized from the observed s
 
 > If your viewer does not render the embedded video, download [`assets/Supplementary_Video_1.mp4`](assets/Supplementary_Video_1.mp4) directly.
 
-## Four-step workflow
+## Reproducing the paper
 
-The whole paper is reproduced by **train → test → cf → plots**.
-
-### 1. Train
+Five steps end-to-end: **sample data → train → test → counterfactual analysis → plot**.  Each step takes `--exp_dir` and reads `specs.json` from that directory; commands below are for the SCM (`experiment_final`), repeat with `experiments/experiment_baseline/` for the MLP baseline.
 
 ```bash
+# 0. Sample SDF point-distance pairs from the aligned VTK meshes
+#    (one samples_<tt>.npz per subject per cardiac phase tt ∈ {00, 05, …, 95})
+python data/sample_distances_time.py -c data/data_config.json
+
+# 1. Train  — joint INR + frozen SCM (use --pretrain_scm to fit the SCM first)
 python train_scm.py --exp_dir experiments/experiment_final/ --pretrain_scm
-python Train.py     --exp_dir experiments/experiment_baseline/
-```
 
-### 2. Test
+# 2. Test   — test-time latent optimisation, writes latent_codes/ + reconstructed meshes
+python test_scm.py  --exp_dir experiments/experiment_final/ --resume last --task sequence_completion_test
 
-```bash
-python test_scm.py --exp_dir experiments/experiment_final/    --resume last --task sequence_completion_test
-python Test.py     --exp_dir experiments/experiment_baseline/ --resume last --task sequence_completion_test
-```
-
-### 3. Counterfactual analysis
-
-One call per intervention. The paper uses `do(female=1)` and the age sweep `do(age ∈ {40, 50, 60, 70, 80})`:
-
-```bash
+# 3. Counterfactual analysis — one call per intervention, writes volume_*.json under counterfactual_analysis_full/
 for INT in female=1 age=40 age=50 age=60 age=70 age=80; do
-    python counterfactual_analysis_full_cycle.py --exp_dir experiments/experiment_final/    --resume last --task all --intervention $INT
-    python counterfactual_analysis_full_cycle.py --exp_dir experiments/experiment_baseline/ --resume last --task all --intervention $INT
+    python counterfactual_analysis_full_cycle.py \
+        --exp_dir experiments/experiment_final/ --resume last --task all --intervention $INT
 done
+#    Round-trip male → female → male + per-subject Hausdorff/Chamfer
+python roundtrip_cf.py --exp_dir experiments/experiment_final/ --task all
 
-# Cycle-consistency (round-trip male → female → male) + surface-distance metrics
-python roundtrip_cf.py --exp_dir experiments/experiment_final/    --task all
-python roundtrip_cf.py --exp_dir experiments/experiment_baseline/ --task all --baseline
-```
-
-Intervention syntax: `node=value` (absolute) or `node+=delta` (relative).
-
-### 4. Paper figures + tables
-
-```bash
+# 4. Plot  — consumes the JSONs from step 3 and writes Fig 1, Fig 2, Table 1, Table 2 to figures/
 python plot_paper_figures.py \
     --exp_dir experiments/experiment_final/ \
     --baseline_dir experiments/experiment_baseline/ \
     --out_dir figures/
 ```
 
-Writes to `figures/`:
-- `fig1_female.{pdf,png}` — `do(female=1)` violin at t=0 + mean trajectory ± 95 % CI.
-- `fig2_age.{pdf,png}` — LA volume + fractional change vs intervened age (40–80 y) with GT ±5 y window.
-- `table1_female_t0.{csv,tex}` — `do(female=1)` distributions: GT male / GT female / Baseline CF / SCM CF (n, mean, std, median, range).
-- `table2_age.{csv,tex}` — pooled age dose-response (Vol & FC for baseline / SCM / GT).
+Intervention syntax: `node=value` (absolute) or `node+=delta` (relative). The plot script produces `fig1_female`, `fig2_age` (each `.pdf` + `.png`), `table1_female_t0`, and `table2_age` (each `.csv` + `.tex`).
 
 ## Tests
 
