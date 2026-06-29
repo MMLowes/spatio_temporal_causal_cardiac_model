@@ -16,8 +16,6 @@ Applying $\mathrm{do}(\mathrm{age}{=}\alpha)$, where $\alpha \in \{40,50,60,70,8
 
 <img src="assets/Supplementary_Video_1.gif" controls width="800" muted loop></video>
 
-> If your viewer does not render the embedded video, download [`assets/Supplementary_Video_1.mp4`](assets/Supplementary_Video_1.mp4) directly.
-
 ## Reproducing the paper
 
 Five steps end-to-end: **sample data → train → test → counterfactual analysis → plot**.  Each step takes `--exp_dir` and reads `specs.json` from that directory; commands below are for the SCM (`experiment_final`), repeat with `experiments/experiment_baseline/` for the MLP baseline.
