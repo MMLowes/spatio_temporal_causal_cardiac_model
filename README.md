@@ -6,15 +6,15 @@ A 4D implicit neural representation of the left-atrial complex (LA + LAA + PVs) 
 
 ![Method overview: (a) clinical DAG; (b) SCM-conditioned 4D implicit neural representation.](assets/dag_minus_diabetes_v2.png)
 
-*(a) The 6-node clinical DAG (`cardiac_scm_v2.json`). (b) The c-projector pipeline: clinical variables **c** are projected to a condition latent **z_c** through the SCM-aware encoder `g_φ`; a patient-specific shape latent **z_r** is concatenated with **z_c** and a spatio-temporal query **x**, and the SDF decoder `f_θ` predicts the distance `d̂(x)`.*
+*(a) proposed causal graph for cardiac anatomy, where the nodes are grouped to simplify the visualization. An edge between two groups of nodes, $A \to B$, indicates that every node in A connects to every node in B. (b) clinical variables are encoded to the latent space  $\mathbf{z}_c = g_\phi (\mathbf{c})$ and concatenated with the patient latent $\mathbf{z}_r$ and spatio-temporal point $\mathbf{x}$ to estimate the signed distance  $\hat d (\mathbf{x}) = f_\theta(\mathbf{x},\mathbf{z}_c,\mathbf{z}_r)$.*
 
-The SCM extension is implemented as the **c-projector**: clinical values from the SCM are standardised and projected to the INR's condition latent through a small MLP. Image gradients never reach the SCM, which is pretrained on the demographic table and frozen during INR training. Counterfactual generation propagates `do()` interventions through the DAG and re-projects to the condition latent.
+During counterfactual generation $\mathbf{z}_r$ is optimized from the observed surfaces and observed clinical values, then the clinical variables are changed with the SCM to generate $\mathbf{z}_c$ for the counterfactual surfaces.
 
 ## Counterfactual age sweep — example
 
-`do(age ∈ {40, 50, 60, 70, 80})` applied to a single test patient, factual male in the centre. The LA-complex volume grows monotonically with intervened age, matching the observational dose-response in the cohort.
+`do(age ∈ {40, 50, 60, 70, 80})` applied to a single test patient (age=83). 
 
-<video src="assets/Supplementary_Video_1.mp4" controls width="800" muted loop></video>
+<img src="assets/Supplementary_Video_1.gif" controls width="800" muted loop></video>
 
 > If your viewer does not render the embedded video, download [`assets/Supplementary_Video_1.mp4`](assets/Supplementary_Video_1.mp4) directly.
 
