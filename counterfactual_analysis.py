@@ -453,6 +453,10 @@ def task_volume_distribution(args, specs, model, shape_codes, test_files, demogr
     print(f"  Saved: {json_path}")
     _print_summary(vols, tag=interv_str)
 
+    if getattr(args, "no_ply", False):
+        print("  --no_ply set: skipping mesh save")
+        return
+
     # ── Mesh generation (t=0, batched) ───────────────────────────────────────
     mesh_dir = os.path.join(out_dir, f"meshes_{tag}")
     print(f"\n  Saving meshes → {mesh_dir}")
@@ -604,6 +608,10 @@ def task_volume_timeseries(args, specs, model, shape_codes, test_files, demograp
     print(f"  Saved: {json_path}")
     _print_timeseries_summary(groups, timesteps)
 
+    if getattr(args, "no_ply", False):
+        print("  --no_ply set: skipping mesh save")
+        return
+
     # ── Mesh generation (all timepoints, batched) ────────────────────────────
     mesh_dir = os.path.join(out_dir, f"meshes_{tag}")
     print(f"\n  Saving meshes → {mesh_dir}")
@@ -707,6 +715,8 @@ def main():
                         help="Voxel grid resolution for volume computation (default 128).")
     parser.add_argument("--vol_batch_size", "-vb", default=16, type=int,
                         help="Subjects per volume batch (higher = faster, more VRAM).")
+    parser.add_argument("--no_ply", action="store_true",
+                        help="Skip saving PLY meshes (volumes-only).  Major speed-up for large sweeps.")
     args = parser.parse_args()
 
     torch.set_float32_matmul_precision("high")

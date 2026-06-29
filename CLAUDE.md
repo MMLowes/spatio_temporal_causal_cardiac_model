@@ -2,49 +2,87 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-This codebase learns a continuous **4D signed distance field (SDF)** representation of the cardiac cycle, conditioned on patient demographics. The central research goal is to integrate a **structural causal model (SCM)** of clinical variables with the 4D INR auto-decoder so that the demographic conditioning is causally grounded and supports counterfactual generation (e.g. "how would this patient's heart look if their BMI were 35?").
+This codebase learns a continuous **4D signed distance field (SDF)** representation of the cardiac cycle, conditioned on patient demographics. The central research goal is to integrate a **structural causal model (SCM)** of clinical variables with the 4D INR auto-decoder so that the demographic conditioning is causally grounded and supports counterfactual generation (e.g. *"how would this patient's heart look if their BMI were 35?"*).
+
+The paper reports two configurations:
+
+- `experiments/experiment_final/` — the **SCM** variant (c-projector, 6-node DAG, no diabetes, smoking → SBP edge). This is the paper headline.
+- `experiments/experiment_baseline/` — the **MLP baseline** comparator from MICCAI 2024.
+
+Everything in the repo is organised around a **four-step workflow**:
+
+```
+train  →  test  →  cf  →  plots
+```
+
+with one Python entry point per step (or two when both models need to run).
 
 ---
 
-## Model Variants
+## Four-step workflow
 
-| Variant | Experiment dir | Entry points | Condition encoder |
-|---------|---------------|--------------|-------------------|
-| **Baseline** | `experiment_baseline/` | `Train.py` / `Test.py` | `ConditionModel` — MLP over raw condition vector |
-| **ε-projector** | `experiment_scm/` | `train_scm.py` / `test_scm.py` | `SCMConditionEncoder` — SCM abduction (ε) + projection MLP |
-| **c-projector** | `experiment_c_proj/` | `train_scm.py` / `test_scm.py` | `SCMConditionEncoder` — standardized c + projection MLP (current branch) |
-| **c-projector + full data** | `experiment_c_fulldata/` | `train_scm.py` / `test_scm.py` | Same as c-projector; 782 INR train subjects + 13 352 SCM subjects |
+### 1. Train
 
-**Active branch:** `eps-to-c-projector` — uses the c-projector architecture where `SCMConditionEncoder` conditions on standardized clinical values `c` instead of abducted noise `ε`. The ε-projector (`experiment_scm/`) is kept for comparison. The baseline should remain runnable for ablation studies.
+```bash
+python train_scm.py --exp_dir experiments/experiment_final/    --pretrain_scm
+python Train.py     --exp_dir experiments/experiment_baseline/
+```
 
-Pipeline scripts exist for each experiment:
+### 2. Test (test-time latent optimisation + reconstruction)
 
-| Script | Experiment |
-|--------|-----------|
-| `run_baseline_pipeline.sh` | experiment_baseline |
-| `run_c_proj_pipeline.sh` | experiment_c_proj |
-| `run_c_fulldata_pipeline.sh` | experiment_c_fulldata |
+```bash
+python test_scm.py --exp_dir experiments/experiment_final/    --resume last --task sequence_completion_test
+python Test.py     --exp_dir experiments/experiment_baseline/ --resume last --task sequence_completion_test
+```
+
+### 3. Counterfactual analysis
+
+One call per intervention on each model:
+
+```bash
+for INT in female=1 age=40 age=50 age=60 age=70 age=80; do
+    python counterfactual_analysis_full_cycle.py --exp_dir experiments/experiment_final/    --resume last --task all --intervention $INT
+    python counterfactual_analysis_full_cycle.py --exp_dir experiments/experiment_baseline/ --resume last --task all --intervention $INT
+done
+
+# Optional cycle-consistency (male → female → male)
+python roundtrip_cf.py        --exp_dir experiments/experiment_final/    --task all
+python roundtrip_cf.py        --exp_dir experiments/experiment_baseline/ --task all --baseline
+python roundtrip_hausdorff.py --exp_dir experiments/experiment_final/
+python roundtrip_hausdorff.py --exp_dir experiments/experiment_baseline/ --baseline
+```
+
+### 4. Paper figures + tables
+
+```bash
+python plot_paper_figures.py \
+    --exp_dir experiments/experiment_final/ \
+    --baseline_dir experiments/experiment_baseline/ \
+    --out_dir figures/
+```
+
+Produces `figures/fig1_female.{pdf,png}`, `figures/fig2_age.{pdf,png}`, `figures/table1_female_t0.{csv,tex}`, `figures/table2_age.{csv,tex}` — i.e. everything that appears in the paper.
 
 ---
 
-## Environment Setup
+## Environment setup
 
 **Requirements:** Python 3.12, NVIDIA driver ≥ 525 (CUDA 12.x), PyTorch 2.4+.
 
 ```bash
-# 1. Install PyTorch from the CUDA index matching your driver (cu124, cu126, …)
+# 1. PyTorch — pick the CUDA index URL that matches your driver
 pip install torch --index-url https://download.pytorch.org/whl/cu126
 
-# 2. Install everything else
+# 2. Everything else
 pip install -r requirements.txt
 ```
 
-Key dependencies: Python 3.12, PyTorch 2.4+, pytorch-lightning 2.x, zuko 1.x.
+Key dependencies: pytorch-lightning 2.x, zuko 1.x, SimpleITK, vtk, scikit-image, scipy, pandas, matplotlib.
 
 > **GPU:** Tested on RTX 5090 (CUDA 12.x).
 > Do **not** install `torchvision` — mismatched wheels break pytorch-lightning's import.
 
-> **Conda env:** Uses the `causal` conda env. Activate with `conda activate causal` before any script.
+> **Conda env:** the `causal` conda env. Activate with `conda activate causal` before any script.
 
 ---
 
@@ -52,50 +90,40 @@ Key dependencies: Python 3.12, PyTorch 2.4+, pytorch-lightning 2.x, zuko 1.x.
 
 ### Shared backbone
 
-All causal variants share the same spatial decoder and shape latent structure:
+Both the baseline and the SCM variant share the same spatial decoder and shape-latent structure:
 
 - **`SdfDecoder`** (`models/decoder_arch.py`): 8-layer DeepSDF-style MLP with skip connection at layer 4. Input: `[condition_latent | shape_latent | x, y, z, t]`. When `time_encoding: true`, `t` is encoded as `[cos(2π·t/100), sin(2π·t/100)]` (5-dim coord vector). Outputs a scalar SDF value.
 - **`lat_vecs`** (`nn.Embedding`): Per-subject learnable shape latent code (`shape_latent_size`). One embedding per training subject. At test time only `lat_vecs` is optimised; everything else is frozen.
 
 **Forward**: `[condition_latent | shape_latent]` broadcast over (x,y,z,t) points → SdfDecoder → clamped L1 loss + L2 regularisation on shape codes (ramped over `reg_warmup_epochs`).
 
-**SDF sign convention**: **Positive SDF = inside the LA cavity**, negative = outside. This is the opposite of standard DeepSDF. Volume computation must count `SDF > 0` voxels. Marching cubes zero-crossings are unaffected.
+**SDF sign convention**: **Positive SDF = inside the LA cavity**, negative = outside. This is the opposite of standard DeepSDF. Volume computation must count `SDF > 0` voxels. Marching-cubes zero-crossings are unaffected.
 
-**Coordinate system**: All SDF samples, GT VTK meshes, and reconstructed PLY meshes use **normalised units** (`1 unit ≈ 106 mm`). Do not divide PLY coordinates by `align_scale` when saving — this was a past bug that produced mm-scale PLY files.
-
----
+**Coordinate system**: All SDF samples, GT VTK meshes, and reconstructed PLY meshes use **normalised units** with `align_scale = global_scale × scale_margin ≈ 0.006120` (norm units per mm). So **1 normalised unit ≈ 163.4 mm**, and the SDF clamp `δ = 0.1` ≈ 16.3 mm. Do not divide PLY coordinates by `align_scale` when saving — this was a past bug that produced mm-scale PLY files.
 
 ### Baseline condition encoder — `ConditionModel` (`models/condition_arch.py`)
 
-Small MLP mapping the raw encoded condition vector directly to `condition_latent_size`.
+Small MLP mapping the raw encoded condition vector directly to `condition_latent_size`. Model class: `CombinedModelMLP` (`models/causal/combined_model_mlp.py`) — also `CombinedModel` in `models/combined_model.py` for the original MICCAI 2024 build.
 
-**Model class**: `CombinedModel` (`models/combined_model.py`)
+### SCM condition encoder — `SCMConditionEncoder` (`models/causal/combined_model_scm.py`)
 
----
-
-### Causal condition encoder — `SCMConditionEncoder` (`models/causal/combined_model_scm.py`)
-
-**Current architecture (c-projector, `eps-to-c-projector` branch):**
+**c-projector architecture:**
 
 ```
 raw_conditions  →  standardize(c)  →  projection MLP  →  condition_latent
 ```
 
-Continuous nodes are z-scored via the SCM's fitted `_mean_<node>`/`_std_<node>` buffers; binary nodes pass through as 0/1. The SCM is used only for counterfactual value propagation (`scm.counterfactual()`) — **image-loss gradients never reach the SCM**. Recommended: `freeze_scm: true` with a pretrained SCM.
+Continuous nodes are z-scored via the SCM's fitted `_mean_<node>` / `_std_<node>` buffers; binary nodes pass through as 0/1. The SCM is used only for counterfactual value propagation (`scm.counterfactual()`) — **image-loss gradients never reach the SCM**. Recommended: `freeze_scm: true` with a pretrained SCM.
 
-**Why c-projector over ε-projector:**
-1. CF cascade fully visible — `do(bmi)` propagates to `hr`, `sbp` etc., and all changed values reach the projector.
-2. Image gradients decouple from SCM — cleaner separation of concerns.
-
-**Model class**: `CombinedModelSCM` (`models/causal/combined_model_scm.py`)
+Model class: `CombinedModelSCM` (`models/causal/combined_model_scm.py`).
 
 #### Joint training objective
 
 ```
-L = L_SDF  +  λ_reg · L_shape_reg  +  λ_mle · L_SCM_MLE
+L = clamped-L1(SDF)  +  λ_reg · ‖z_s‖₂ (ramped)  +  λ_mle · L_SCM_NLL (ramped)
 ```
 
-Set `scm_mle_weight: 0` and `freeze_scm: true` (recommended for c-projector) to disable the MLE term entirely.
+with clamp value δ = 0.1 (≈ 16.3 mm). For `experiment_final` we set `freeze_scm: true` and `scm_mle_weight: 0`, so the SCM contributes only counterfactual value propagation.
 
 #### Test-time optimisation — freeze contract
 
@@ -113,211 +141,143 @@ Set `scm_mle_weight: 0` and `freeze_scm: true` (recommended for c-projector) to 
 1. `scm.counterfactual(obs, intervention)` → CF natural-unit values (abduction + intervention + forward propagation inside the SCM).
 2. Standardize `c_cf` → project → condition latent. No re-abduction.
 
-Interventions for `sequence_counterfactual`:
-```bash
-python test_scm.py ... --task sequence_counterfactual --intervention sbp=180
-python test_scm.py ... --task sequence_counterfactual --intervention sbp=180,bmi=35
-```
-
 ---
 
-## Commands
+## Data format
 
-### Baseline model
-```bash
-python Train.py --exp_dir "experiments/experiment_baseline/" --batch_size 16 --workers 16
-python Test.py  --exp_dir "experiments/experiment_baseline/" --resume last --task sequence_completion_test
-```
-
-### Causal model — training
-```bash
-# Pretrain SCM then immediately start joint training (recommended):
-python train_scm.py --exp_dir "experiments/experiment_c_proj/" --pretrain_scm --batch_size 16 --workers 16
-
-# Resume:
-python train_scm.py --exp_dir "experiments/experiment_c_proj/" --resume last
-```
-
-### Causal model — inference (`test_scm.py`)
-
-```bash
-# Test-time latent optimisation + full reconstruction (skips existing latents)
-python test_scm.py --exp_dir "experiments/experiment_c_proj/" --resume last \
-    --task sequence_completion_test --no_nifti --recon_batch_size 16
-
-# Quick single-subject check
-python test_scm.py --exp_dir "experiments/experiment_c_proj/" --resume last \
-    --task sequence_completion_test_single --no_nifti
-
-# Other tasks
-python test_scm.py ... --task sequence_completion_training
-python test_scm.py ... --task sequence_generation
-python test_scm.py ... --task sequence_counterfactual
-```
-
-**Key `test_scm.py` flags:**
-
-| Flag | Default | Purpose |
-|------|---------|---------|
-| `--recon_batch_size` | 8 | Subjects decoded simultaneously |
-| `--no_nifti` | off | Skip NIfTI SDF saves (PLY only); saves ~50% I/O |
-| `--retrieval_res` | 128 | Voxel grid resolution |
-
-### Counterfactual analysis
-
-**Prerequisite**: run `sequence_completion_test` first to populate `latent_codes/`.
-
-```bash
-# Single-frame volume analysis
-python counterfactual_analysis.py \
-    --exp_dir experiments/experiment_c_proj/ --resume last \
-    --task volume_distribution --intervention female=1 --vol_batch_size 16
-
-python counterfactual_analysis.py \
-    --exp_dir experiments/experiment_c_proj/ --resume last \
-    --task volume_timeseries --intervention female=1 --vol_batch_size 16
-
-# Full-cycle variant
-python counterfactual_analysis_full_cycle.py \
-    --exp_dir experiments/experiment_c_proj/ --resume last \
-    --task all --intervention female=1 --recon_batch_size 16 --vol_batch_size 16
-```
-
-**Intervention syntax**: `node=value` (absolute) or `node+=delta` (relative), e.g. `female=1`, `age+=20`, `bmi=35`.
-
-**Continuous intervention grouping**: for absolute interventions on continuous variables (e.g. `bmi=35`), subjects are split at the median of the intervention value — those above form the "high" group (factual), those below are intervened on. See `_resolve_direction()` in `counterfactual_analysis.py`.
-
-Training logs to W&B project `"SpatioTemporalHeart_SCM"`.
-
----
-
-## Data Format
-
-Each subject folder under `data_path` contains:
-- `samples_<tt>.npz` per time frame. Each `.npz` has `pos` (SDF > 0, outside LA) and `neg` (SDF < 0, inside LA wall / background) arrays with columns `[x, y, z, sdf, time]`.
+Each subject folder under `data_path` contains `samples_<tt>.npz` per time frame. Each `.npz` has `pos` (SDF > 0, outside LA) and `neg` (SDF < 0, inside LA wall / background) arrays with columns `[x, y, z, sdf, time]`.
 
 **Demography CSV** (`demography_csv` in specs): one row per subject, columns in `scm_node_order`, raw natural units. `column_mapping` handles name mismatches.
 
-**Two demography CSVs exist:**
-| CSV | Subjects | Used by |
-|-----|----------|---------|
-| `DTU-CFA2_V2_demography.csv` | ~960 (matched to INR splits) | `experiment_scm`, `experiment_c_proj` |
-| `DTU-CFA2_V2_demography_full.csv` | ~13 544 | `experiment_c_fulldata` (SCM training only) |
-
-**Data splits:**
+**Data splits** (`data/splits/`):
 | File | Subjects | Purpose |
 |------|----------|---------|
-| `data/splits/train.json` | 679 | INR training (standard) |
-| `data/splits/train_full.json` | 782 | INR training (extended — 103 additional subjects with samples + demography) |
-| `data/splits/val.json` | 85 | Validation |
-| `data/splits/test.json` | 196 | Test |
-
-**SCM training data** (`_load_scm_train_df` in `train_scm.py`): excludes test and val subjects from the demography CSV, using all remaining rows. This allows the full demography CSV to provide many more SCM training subjects than the INR train split.
+| `train.json` | 679 | INR training |
+| `val.json`   | 85  | Validation |
+| `test.json`  | 196 | Test |
 
 Split format: `{"acronym": {"LALAA": [id, ...]}}`. Keys set by `split_dataset` / `split_class` in specs.
 
+**SCM training data** (`_load_scm_train_df` in `train_scm.py`) excludes test and val subjects from the demography CSV, using all remaining rows.
+
 ---
 
-## Output Structure
+## Output structure
 
 ```
-experiments/experiment_c_proj/
+experiments/experiment_final/
 ├── checkpoints/                    # Lightning checkpoints + scm_weights.pth
 ├── latent_codes/                   # Per-subject [cond|shape] codes, single-frame optimised
 │   └── {id}_latent.npz             #   code[:128] = cond_latent, code[128:] = shape_latent
 ├── latent_codes_full/              # Same, full-cycle optimised (all 20 timepoints)
-├── sequence_completion_test/       # Reconstructed PLY meshes (normalised units)
-│   └── {id}/mesh_recon/*.ply
-├── sequence_counterfactual/        # Per-subject factual + CF meshes
-├── counterfactual_analysis/        # Volume analysis from latent_codes/
-│   ├── volume_distribution_*.json
-│   ├── volume_timeseries_*.json
-│   └── meshes_*/
-└── counterfactual_analysis_full/   # Same, from latent_codes_full/
+├── sequence_completion_test_full/  # Reconstructed PLY meshes from latent_codes_full
+└── counterfactual_analysis_full/
+    ├── volume_distribution_*.json
+    ├── volume_timeseries_*.json
+    └── roundtrip_female_male/
+        ├── volume_distribution_roundtrip.json
+        ├── volume_timeseries_roundtrip.json
+        ├── delta_vol_obs_cf2.json
+        ├── roundtrip_latents.npz          # zr / zr2 / cond_latents cache
+        ├── surface_distances.csv          # per-subject Hausdorff / Chamfer (mm)
+        └── surface_distances_summary.json
 ```
 
-**Latent file layout**: `_latent.npz["code"]` is a 1D array `[cond_latent (128,) | shape_latent (64,)]`.
+Latent file layout: `_latent.npz["code"]` is `[cond_latent (128,) | shape_latent (64,)]`.
 
 ---
 
-## Experiment Configuration
+## Experiment configuration
 
-All hyperparameters live in `experiments/<name>/specs.json`.
-
-**Causal-only keys:**
+All hyperparameters live in `experiments/<name>/specs.json`. Causal-only keys:
 
 | Key | Purpose |
 |-----|---------|
-| `scm_spec_path` | Path to DAG JSON |
+| `scm_spec_path` | Path to DAG JSON (`cardiac_scm_v2.json` for `experiment_final`) |
 | `scm_weights_path` | Pre-trained SCM `.pth`, or `null` (set automatically by `--pretrain_scm`) |
 | `scm_node_order` | Column order of the raw condition vector |
 | `freeze_scm` | Keep SCM weights fixed — recommended `true` for c-projector |
 | `scm_mle_weight` | Weight for tabular NLL term — set `0` when `freeze_scm: true` |
-| `latent_specs.scm_lr` | LR for SCM mechanisms (unused when frozen) |
 | `latent_specs.condition_latent_size` | Dimension of condition latent (128) |
 | `latent_specs.shape_latent_size` | Dimension of shape latent (64) |
+| `latent_specs.clamp_value` | SDF clamp δ (default 0.1 ≈ 16.3 mm) |
 | `latent_specs.num_examples` | Number of INR training subjects (must match train split length) |
 | `data_specs.time_encoding` | `true` → cos/sin time encoding |
-| `demography_csv` | Path to demography CSV (INR conditions + SCM training data) |
+| `demography_csv` | Path to demography CSV |
 | `subject_id_col` | CSV column matching split-file instance names |
 | `column_mapping` | `{scm_node: csv_column}` for name mismatches |
 | `condition_model_specs.projection_hidden` | Hidden dim of projection MLP (64) |
 
 ---
 
-## Volume Computation
+## Volume computation
 
 `compute_volume(sdf_grid, grid_extent, retrieval_res)` in `counterfactual_analysis.py`:
 
 ```python
-voxel_size = (2 * grid_extent) / (retrieval_res - 1)
+voxel_size   = (2 * grid_extent) / (retrieval_res - 1)
 volume_norm3 = float((sdf_grid > 0).sum()) * voxel_size ** 3   # SDF > 0 = inside LA
 volume_ml    = volume_norm3 * TO_ML
 ```
 
-`TO_ML = (1 / ALIGN_SCALE)^3 / 1000`, `ALIGN_SCALE = global_scale × scale_margin`.
+`TO_ML = (1 / ALIGN_SCALE)^3 / 1000`, `ALIGN_SCALE = global_scale × scale_margin`. Read from `data/data_config.json` — **never hard-code them**. Currently `global_scale = 0.00764992`, `scale_margin = 0.8`, so `ALIGN_SCALE ≈ 0.006120`, `TO_ML ≈ 4363`. Expected LA volume ≈ 70–95 ml at t=0 for adults.
 
-`global_scale` and `scale_margin` are loaded from `data/data_config.json` — **never hardcode them**. Currently `global_scale = 0.00764992`, `scale_margin = 0.8`, so `ALIGN_SCALE ≈ 0.006120`, `TO_ML ≈ 4363`. Expected LA volume ≈ 20–30 ml at t=0.
-
-**Do not** count `SDF < 0` — gives ~1200 ml (entire grid) due to inverted SDF convention.
+**Do not** count `SDF < 0` — gives ~1200 ml (entire grid) due to the inverted SDF convention.
 
 ---
 
-## Reconstruction Notes
+## Reconstruction notes
 
-`reconstruct_from_latent_code_time()` returns the raw SDF tensor with no axis flip. `_sdf_grid_batch()` also returns unflipped tensors. PLY files are saved in normalised units — **do not pass `scale=align_scale`** to `convert_sdf_samples_to_ply`.
+`reconstruct_from_latent_code_time()` returns the raw SDF tensor with no axis flip. `_sdf_grid_batch()` returns a **list** of CPU tensors (one per subject) — callers should iterate, not stack-and-flatten. PLY files are saved in normalised units; **do not pass `scale=align_scale`** to `convert_sdf_samples_to_ply`.
 
 **Batched reconstruction** (`_sdf_grid_batch`): processes B subjects simultaneously. Use `--recon_batch_size 16` on RTX 5090.
 
 ---
 
-## Counterfactual Analysis Scripts
+## Counterfactual analysis scripts
 
-### `counterfactual_analysis.py`
-Population-level volume analysis using latents from `latent_codes/`.
+### `counterfactual_analysis.py` / `counterfactual_analysis_full_cycle.py`
 
-- `volume_distribution`: volumes at t=0, one PLY mesh per subject
-- `volume_timeseries`: volumes at all 20 timepoints, per-timepoint PLY meshes
-- `_resolve_direction(intervention)`: for continuous absolute interventions, determines which subjects form the factual/CF groups by splitting at the intervention value median
+Population-level volume analysis. Single-frame variant uses `latent_codes/`; full-cycle variant first re-optimises latents on the full cardiac cycle (1600 epochs) and writes to `latent_codes_full/` + `counterfactual_analysis_full/`.
 
-### `counterfactual_analysis_full_cycle.py`
-Same analysis but first optimises latent codes on the full cardiac cycle.
-
-- `--task optimise`: fits latent codes to all 20 timeframes (1600 epochs)
+- `volume_distribution`: volumes at t=0, one PLY per subject (use `--no_ply` to skip mesh saves during sweeps)
+- `volume_timeseries`: volumes at all 20 timepoints
 - `--task all`: optimise + volume_distribution + volume_timeseries
-- Saves to `latent_codes_full/` and `counterfactual_analysis_full/`
+
+**Intervention syntax**: `node=value` (absolute) or `node+=delta` (relative).
+
+For continuous absolute interventions (e.g. `bmi=35`), subjects are split at the median of the intervention value — those above form the "high" group (factual), those below are intervened on. See `_resolve_direction()`.
+
+Training logs to W&B project `"SpatioTemporalHeart_SCM"`.
+
+### `roundtrip_cf.py`
+
+Round-trip cycle-consistency test: obs (male) → CF₁ = do(female=1) → re-fit shape latent zr₂ on CF₁'s decoded SDF → CF₂ = do(female=0) re-abducted from CF₁.
+
+- For the SCM, CF₂ ≠ obs because re-abduction yields different mediator (BMI / HR / SBP) values than the original male.
+- For the baseline (MLP), `do(female=0) ∘ do(female=1)` is column-overwrite identity → CF₂ = decode(factual_cond, zr₂), and the only error is from the zr₂ refit. This makes the baseline a **trivial round-trip floor**, not a comparator.
+- Caches `roundtrip_latents.npz` so downstream shape analyses skip the expensive zr₂ refit.
+
+### `roundtrip_hausdorff.py`
+
+Surface-distance metrics for the round-trip. If `roundtrip_latents.npz` exists it loads the cached zr₂ + cond latents; otherwise it runs the optimisation in-process. Reports per-subject **Hausdorff**, **H95** (95th-percentile NN dist), **Chamfer-L1** (mean bidirectional NN dist), **Chamfer-L2** (mean squared NN dist), and the RMS variant — all in mm via `ALIGN_SCALE`.
 
 ---
 
-## Notebooks
+## Paper figures
 
-| Notebook | Purpose |
-|----------|---------|
-| `notebooks/comparison_baseline_scm.ipynb` | Multi-experiment comparison: Baseline vs SCM for `female=1` and `bmi=35` interventions. Single-frame and full-cycle sections. |
-| `notebooks/counterfactual_plots.ipynb` | Detailed CF plots for a single experiment |
-| `notebooks/scm_visualization.ipynb` | DAG edge weights (standardised β coefficients from the SCM) |
+`plot_paper_figures.py` is the **single** entry point for paper outputs. It consumes the CF JSONs produced in step 3 and writes:
 
-GT data loaded from `/data/DTU-CFA-2-V2/LALAAPV/aligned_mesh/` — VTK files in normalised units.
+| File | What |
+|------|------|
+| `figures/fig1_female.{pdf,png}` | Violin distribution of `do(female=1)` LA-complex volume at t=0 vs GT female and GT male + mean trajectory ± 95 % CI over the cardiac cycle |
+| `figures/fig2_age.{pdf,png}` | Pooled LA volume + fractional change vs intervened age (40–80 y), with GT ±5 y window overlaid |
+| `figures/table1_female_t0.{csv,tex}` | `do(female=1)` distributions at t=0: GT male, GT female, baseline CF, SCM CF — n / mean / std / median / range |
+| `figures/table2_age.{csv,tex}` | Pooled age dose-response: Vol Baseline / SCM / GT, FC Baseline / SCM / GT |
+
+The script reads `data/data_config.json` for `ALIGN_SCALE` → `TO_ML` and ground-truth VTK meshes from `/data/DTU-CFA-2-V2/LALAAPV/aligned_mesh/`.
+
+`notebooks/` is git-ignored — exploratory work only, not part of the repo.
 
 ---
 
@@ -332,27 +292,29 @@ GT data loaded from `/data/DTU-CFA-2-V2/LALAAPV/aligned_mesh/` — VTK files in 
 
 ---
 
-## Causal Module (`models/causal/`)
+## Causal module (`models/causal/`)
 
 | File | Purpose |
 |------|---------|
-| `models/causal/dag.py` | `DAGSpec`, `NodeSpec`, `load_spec`, `validate_observations` |
-| `models/causal/mechanisms.py` | `NSFContinuous`, `ConditionalGaussian`, `EmpiricalBernoulli`, `ConditionalBernoulli`, `build_mechanism` |
-| `models/causal/clinical_scm.py` | `ClinicalSCM`: `fit`, `log_prob`, `abduct`, `counterfactual`, `sample` |
-| `models/causal/combined_model_scm.py` | `SCMConditionEncoder` (c-projector), `CombinedModelSCM` |
-| `models/causal/combined_model_scm_cinema.py` | `CombinedModelSCMCinema` (SIREN+FiLM decoder) |
-| `models/causal/__init__.py` | Exports `ClinicalSCM`, `load_spec` |
+| `dag.py` | `DAGSpec`, `NodeSpec`, `load_spec`, `validate_observations` |
+| `mechanisms.py` | `NSFContinuous`, `ConditionalGaussian`, `EmpiricalBernoulli`, `ConditionalBernoulli`, `build_mechanism` |
+| `clinical_scm.py` | `ClinicalSCM`: `fit`, `log_prob`, `abduct`, `counterfactual`, `sample` |
+| `combined_model_scm.py` | `SCMConditionEncoder` (c-projector), `CombinedModelSCM` |
+| `combined_model_mlp.py` | `CombinedModelMLP` for the baseline |
+| `__init__.py` | Exports `ClinicalSCM`, `load_spec` |
 
-**Cardiac DAG** (`cardiac_scm_v1.json` in each experiment dir): `age/female → smoking/bmi → diabetes/hr/sbp → Zc (image)`.
+### Cardiac DAG (`cardiac_scm_v2.json` in `experiment_final/`)
 
-**Topological order**: `age, female, smoking, bmi, diabetes, hr, sbp`.
+Nodes: `age, female, smoking, bmi, hr, sbp` (no diabetes). Edges: `age/female → smoking/bmi`, `age/female/smoking/bmi → hr/sbp`, then all six → image latent.
+
+**Topological order**: `age, female, smoking, bmi, hr, sbp`.
 
 ### Key design notes
 
 - **Standardisation**: `fit()` computes z-score buffers from training data. Public API is natural units.
 - **Binary abduction (Pawlowski midpoint)**: Y=1 → ε = p(pa)/2; Y=0 → ε = (p(pa)+1)/2.
 - **Counterfactual correctness**: propagation uses counterfactual parents at each step.
-- **c-projector standardization**: reads `scm._mean_<node>`/`scm._std_<node>` buffers — only valid after `fit()` or loading pretrained weights via `--pretrain_scm`.
+- **c-projector standardization**: reads `scm._mean_<node>` / `scm._std_<node>` buffers — only valid after `fit()` or loading pretrained weights via `--pretrain_scm`.
 
 ### Tests
 

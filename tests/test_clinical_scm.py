@@ -63,7 +63,7 @@ ABC_SPEC = {
     },
 }
 
-CARDIAC_JSON = ROOT / "configs" / "scm" / "cardiac_scm_v1.json"
+CARDIAC_JSON = ROOT / "experiments" / "experiment_final" / "cardiac_scm_v2.json"
 
 
 def _write_spec(spec_dict: dict) -> str:
@@ -141,10 +141,10 @@ def test_spec_unknown_parent_raises():
 
 def test_cardiac_spec_loads_and_topo_order():
     spec = load_spec(CARDIAC_JSON)
-    assert spec.name == "cardiac_scm_v1"
+    assert spec.name == "cardiac_scm_v2"
 
     trained = set(spec.trained_nodes)
-    assert "la" not in trained, "external_image node must be excluded from trained_nodes"
+    assert "Zc" not in trained, "external_image node must be excluded from trained_nodes"
 
     # Every node must come after all its trained parents
     pos = {n: i for i, n in enumerate(spec.topo_order)}
@@ -155,10 +155,10 @@ def test_cardiac_spec_loads_and_topo_order():
                     f"Topo violation: {parent} (pos {pos[parent]}) should come before {node} (pos {pos[node]})"
                 )
 
-    # Check a valid prefix ordering: age and sex must precede all their descendants
+    # Check a valid prefix ordering: age and female must precede all their descendants
     assert pos["age"] < pos["bmi"]
     assert pos["age"] < pos["smoking"]
-    assert pos["sex"] < pos["bmi"]
+    assert pos["female"] < pos["bmi"]
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +359,9 @@ def test_sampling_marginals():
     for ext in spec.external_nodes:
         assert ext not in samples, f"sample() must not include external_image node '{ext}'"
 
+    # Sanity check: the cardiac DAG ships with at least one external_image node.
+    assert len(spec.external_nodes) >= 1
+
 
 # ---------------------------------------------------------------------------
 # Test 8: External_image handling
@@ -377,23 +380,24 @@ def test_external_image_handling():
     n = 50
     rng = np.random.default_rng(0)
     df = pd.DataFrame({
-        "age":      rng.uniform(40, 80, n).astype(np.float32),
-        "sex":      rng.integers(0, 2, n).astype(np.float32),
-        "smoking":  rng.integers(0, 2, n).astype(np.float32),
-        "bmi":      rng.uniform(18, 40, n).astype(np.float32),
-        "diabetes": rng.integers(0, 2, n).astype(np.float32),
-        "hr":       rng.uniform(50, 100, n).astype(np.float32),
-        "sbp":      rng.uniform(100, 180, n).astype(np.float32),
-        # 'la' is intentionally absent
+        "age":     rng.uniform(40, 80, n).astype(np.float32),
+        "female":  rng.integers(0, 2, n).astype(np.float32),
+        "smoking": rng.integers(0, 2, n).astype(np.float32),
+        "bmi":     rng.uniform(18, 40, n).astype(np.float32),
+        "hr":      rng.uniform(50, 100, n).astype(np.float32),
+        "sbp":     rng.uniform(100, 180, n).astype(np.float32),
+        # external_image nodes (e.g. 'Zc') are intentionally absent
     })
     scm.fit(df, epochs=5, verbose=False)
 
-    # sample() must not include 'la'
+    # sample() must not include external_image nodes
     with torch.no_grad():
         s = scm.sample(10)
-    assert "la" not in s, "sample() must not include external_image nodes"
+    for ext in spec.external_nodes:
+        assert ext not in s, f"sample() must not include external_image node '{ext}'"
 
-    # Intervening on 'la' must raise ValueError
+    # Intervening on any external_image node must raise ValueError
     obs = {c: torch.tensor(df[c].values[:10]) for c in spec.trained_nodes}
-    with pytest.raises(ValueError, match="external_image"):
-        scm.counterfactual(obs, intervention={"la": 0.0})
+    for ext in spec.external_nodes:
+        with pytest.raises(ValueError, match="external_image"):
+            scm.counterfactual(obs, intervention={ext: 0.0})

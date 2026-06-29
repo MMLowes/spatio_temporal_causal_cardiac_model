@@ -285,6 +285,8 @@ def main():
     parser.add_argument("--recon_batch_size", "-rb", default=8, type=int)
     parser.add_argument("--vol_batch_size", "-vb", default=16, type=int)
     parser.add_argument("--no_nifti", action="store_true")
+    parser.add_argument("--no_ply",   action="store_true",
+                        help="Skip saving PLY meshes during CF analysis (major speed-up).")
     args = parser.parse_args()
 
     do_optimise  = args.task in ("optimise", "all")

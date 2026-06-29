@@ -1,6 +1,6 @@
 {
-  "name": "cardiac_scm_v1",
-  "description": "Clinical SCM. Zc is the external image mechanism (the INR) and is not trained by ClinicalSCM.",
+  "name": "cardiac_scm_v2",
+  "description": "Clinical SCM. Diabetes removed; smoking added as parent of sbp. Zc is the external image mechanism (the INR) and is not trained by ClinicalSCM.",
   "nodes": {
     "age": {
       "type": "continuous",
@@ -26,12 +26,6 @@
       "unit": "kg/m^2",
       "mechanism": { "kind": "nsf", "transforms": 5, "bins": 8, "hidden_features": [64, 64] }
     },
-    "diabetes": {
-      "type": "binary",
-      "parents": ["age", "female", "bmi", "smoking"],
-      "unit": "0=no, 1=yes",
-      "mechanism": { "kind": "conditional_bernoulli", "hidden_features": [64, 64] }
-    },
     "hr": {
       "type": "continuous",
       "parents": ["age", "female", "bmi", "smoking"],
@@ -40,13 +34,13 @@
     },
     "sbp": {
       "type": "continuous",
-      "parents": ["age", "female", "bmi"],
+      "parents": ["age", "female", "bmi", "smoking"],
       "unit": "mmHg",
       "mechanism": { "kind": "nsf", "transforms": 5, "bins": 8, "hidden_features": [64, 64] }
     },
     "Zc": {
       "type": "external_image",
-      "parents": ["age", "female", "smoking", "bmi", "diabetes", "hr", "sbp"],
+      "parents": ["age", "female", "smoking", "bmi", "hr", "sbp"],
       "unit": "SDF over 4D spacetime",
       "note": "Image mechanism (INR auto-decoder) lives in models/inr/. NOT trained by ClinicalSCM; listed here for DAG completeness so parent edges are recorded."
     }
