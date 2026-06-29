@@ -73,11 +73,7 @@ tea_debug.log
 .DS_Store
 Thumbs.db
 
-# Assets / media (generated figures and GIFs)
-assets/
-*.gif
-*.png
-*.mp4
-
 # Prompt / scratch files
 claude_code_prompt_*.md
+
+CLAUDE.md
